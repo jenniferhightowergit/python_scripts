@@ -1,0 +1,175 @@
+PROJECT RANGER | LOST PUSH SCHEDULE RESEARCH
+Version 0.1 | November 30, 2026
+Status: Initial research plan — findings not yet validated
+======================================================================
+
+1. BUSINESS REQUEST AND SCOPE
+Source: Edmundo's November 25, 2026 email, Research Configuration Groups - Lost Push Schedule.
+
+Research conditions and patterns that could predict ES4e meters at risk of losing their push schedule during future configuration group changes. Consider Maximo purchase date, initial install date and installation date. Approximately 37,000 ES4e meters remain to be moved to the new configuration group. Unresolved lost push schedules result in truck rolls, according to the email. The issue was also identified for other hardware models in March 2022.
+
+Business objective: anticipate additional operational workload and potential truck rolls. Removal prioritization is a possible downstream use, NOT a confirmed requirement and is outside the initial scope. No change to the removal schedule is recommended at this stage.
+
+2. RESEARCH POPULATIONS
+- August 2026: attachment described as 92 meters that encountered lost push schedules during configuration group changes. Workbook contents not yet inspected.
+- November 2026: 25 meter numbers visible in Steve's email reporting missing intervals. Confirm list completeness, overlap with August, and whether push schedule loss is independently confirmed.
+- March 2022: historical incidents involving other models; use for context, not automatically as ES4e training examples.
+- Comparison population: ES4e meters that underwent comparable configuration changes and retained or restored normal scheduled delivery; distinguish initial success from failure followed by recovery.
+- Target population: approximately 37,000 ES4e meters awaiting transition; verify current count and eligibility.
+
+Use meter/configuration-change episode as the analytical grain where repeated changes occur. Preserve incident source, change date, detection date, recovery date and outcome. Deduplicate within episodes without discarding genuine repeat incidents. Missing intervals alone do not establish lost push schedule.
+
+3. AMS KNOWLEDGE BASE — RELEVANT LEADS
+Source: AMS_Operations_Knowledge_Base_v0_8.txt, historical NCM procedure and screenshot-based code reviews; Self_Checks_Script_Logic_and_Concerns_v0_1.txt; AMS_Reporting_and_Process_Inventory_v0_1.txt.
+
+A. Communication status: Normal, Failed, Discovered, Configure and SecConfig appear in NCM triage and AMS Design review. Test whether pre-change status or transitions differ between affected and successful meters. (Master sections 12, 15, v0.4.)
+B. Meter events: NCM getEventDataQuery retrieves event types and timestamps. Investigate events before the change, including frequency, recency and type. (Master v0.5, item 2.)
+C. Network concentrations: historical NCM procedures recognize geographic clusters as possible shared network/distribution issues. Test collector membership, geography and network conditions; address/ZIP clusters are not proof of network topology. (Master sections 13, 15.)
+D. Time synchronization: historical NCM guidance mentions Command Center checks and possible battery-related work. Test whether prior synchronization events are associated with schedule loss; no causal link established. (Master historical workflow, lines 65–70.)
+E. Prior investigations: NCM and Self Checks retrieve work requests and meter context. Examine pre-change NCM, self-check and investigation history. Work-order completion does not prove restored communications or interval delivery. (Master v0.5, items 4–5; Self Checks sections 2–4.)
+
+4. DATABASE AND CODE ROADMAP
+Observed in historical NCM/Self Checks code; verify current access, schemas, keys, retention and suitability.
+
+EDW:
+  CENTRALSERVICES.VW_EVENTLOG — event history
+  CENTRALSERVICES.VW_EVENTTYPES — event definitions
+  CENTRALSERVICES.VW_ENDPOINTS — endpoint context
+  CENTRALSERVICES.VW_METERS — meter attributes
+  DISCOVERY.VW_CCB_ISYNC_HIST — historical meter associations
+ODS:
+  RPTUSER.CM_ALL_TOWN_VW — meter/service-point/account context
+  RPTUSER.OPS_FR_WR_VW — work-request history
+CADPROD (schema):
+  ORDER_INFO, ORDER_COMPLETION — field work and meter-set outcomes
+Maximo: exact tables/views unknown; locate purchase and installation dates.
+Other sources to locate: configuration-change execution history, push schedule state, interval delivery history, firmware history and collector assignments.
+
+Existing functions to inspect:
+  MTRInfo_query — very high priority; meter, endpoint, current status, last billable read and location context.
+  getEventDataQuery — very high; adapt event retrieval to full pre-change history. Existing query selects latest event before filtering, which may omit relevant earlier events.
+  SelfChecksInfo_Query — high; EDW/ODS meter and service-point enrichment.
+  getWRDataQuery — medium; existing 14/30-day and open-order filters may not suit retrospective analysis.
+  OMS_Query — medium; agency events and possible outage context.
+  countMeterPremiseQuery — lower initially; historical associations; claimed 180-day window not visible in reviewed SQL.
+
+Reuse SQL relationships rather than blindly copying production triage logic. Check METERNO versus MR_MDVC_NUMBER, serial and LAN identifiers; PREM_H, ESI_LOC and SP_ID; join cardinality and historical validity. Current status and current installation attributes may differ from those at incident time. Avoid one-to-many row inflation. Existing Alltown parquet files may provide a convenient starting inventory, but historical snapshots may be necessary.
+
+5. REPORT AND FOLDER INVESTIGATION QUEUE
+These are observed folder names, not verified report contents or confirmed relationships.
+HIGH:
+  Meter Events — preceding events
+  Meter Status Change — historical transitions
+  Communication Delays — pre-existing instability
+  High Volume of SecConfig — configuration exceptions
+  DRG-MISSING 15 MIN — possible interval exceptions
+  DRG RECONFIG REQUESTS — possible reconfiguration history
+MEDIUM:
+  Missing DRG Program — possible programming issues
+  TEMP NONCOMM SUMMARY — prior communication problems
+  MDMS Timeouts and Faults — downstream system issues
+  Self Check events & Quick-Long Re... — possible hardware exceptions
+Confirm DRG meaning, report grain, owner, cadence, data lineage and relationship to push schedules. Inspect representative approved samples before drawing conclusions.
+
+6. DIAGNOSTIC FRAMEWORK — HYPOTHESES ONLY
+Missing interval data may reflect:
+  Hardware/firmware: age, revision, internal faults.
+  Configuration/scheduling: schedule state, group changes, commands.
+  Network/communications: collector, connectivity, status.
+  Downstream processing: ingestion, MDMS, system faults.
+These are competing or overlapping explanations, not established causes. Determine how AMS verifies actual push schedule loss and distinguishes it from other interval-delivery problems. Separate initial failure, remote recovery, unresolved failure and truck roll.
+
+7. CANDIDATE FEATURE INVENTORY
+Static: model, manufacturer, form, class, voltage, hardware revision, firmware, serial prefix, manufacturing cohort/date if available.
+Lifecycle: Maximo purchase date, initial install date, installation date; age since purchase, time in service, time at current installation as of change date. Purchase age is not necessarily manufacturing age.
+Configuration: previous/destination group, change date, batch, command sequence, retries (pre-change only for predictive features).
+Communications: historical status, status transitions, connectivity, collector, last successful communication.
+Reads: pre-change interval completeness and missing interval history; last billable read is not a substitute for interval completeness.
+Events: counts, types, recency, resets, synchronization and power events.
+Maintenance: prior NCM, Self Checks, investigations, work orders and exchanges.
+Geography: DGroup, operating area, service center, network/collector.
+Record availability, source, time reference, null rate and interpretation for each feature. Do not use post-change information as a pre-change predictor.
+
+8. RESEARCH CHECKLIST
+Phase 1 — Establish affected population
+[ ] Load August workbook of 92 meters.
+[ ] Add November list; verify completeness.
+[ ] Check duplicates and overlapping incidents.
+[ ] Identify configuration change dates.
+[ ] Confirm lost push schedule definition and observation window.
+Phase 2 — Static characteristics
+[ ] Retrieve Maximo purchase dates.
+[ ] Retrieve initial and current installation dates.
+[ ] Calculate age at configuration change.
+[ ] Retrieve hardware model, form and firmware where available.
+[ ] Investigate serial number patterns.
+Phase 3 — Historical operational conditions
+[ ] Retrieve pre-change meter events.
+[ ] Investigate historical communication status.
+[ ] Investigate time synchronization events.
+[ ] Retrieve previous NCM and Self Check exceptions.
+[ ] Investigate network and collector concentrations.
+Phase 4 — Comparative analysis
+[ ] Identify successfully transitioned ES4e meters with comparable follow-up.
+[ ] Compare affected and unaffected populations.
+[ ] Calculate failure rates and relative risk where denominators are known.
+[ ] Validate potential risk indicators.
+[ ] Estimate workload exposure for remaining meters, if evidence permits.
+
+9. ANALYTICAL METHODOLOGY AND OUTPUTS
+Start with data quality, descriptive distributions, missingness, cohort comparisons and effect sizes with uncertainty. Compare like-for-like change batches and observation periods; consider confounding by age, firmware, collector and execution conditions. A failure-only list can reveal common characteristics but cannot establish elevated risk or estimate absolute failure probability. If controls are sampled rather than exhaustive, account for sampling before estimating absolute rates.
+
+If data supports it, evaluate interpretable logistic regression or shallow decision trees. Small failure counts, repeated meters and correlated batches may limit reliability. Use temporal or batch-aware validation, assess calibration and precision/recall, and avoid leakage. Do not assume machine learning is necessary.
+
+Proposed outputs: executive summary, research findings with evidence and limitations, validated risk indicators, meter-level risk inventory if feasible, and workload estimates with uncertainty. Tableau visualization is optional, not requested. No removal prioritization without confirmation. Estimate truck-roll exposure only when unresolved failure and remediation rates are supported; distinguish expected failures from expected field visits.
+
+10. NOTEBOOK ORGANIZATION (PROPOSED)
+project_ranger_risk_analysis.ipynb
+01 Research Objectives
+02 Load Known Failure Populations
+03 Data Quality and Deduplication
+04 Meter Attribute Enrichment
+05 Control Population
+06 Exploratory Data Analysis
+07 Statistical Risk Analysis
+08 Predictive Modeling (conditional)
+09 Risk Classification (conditional)
+10 Reporting and Recommendations
+Keep separate from the existing Ranger reporting pipeline initially.
+
+11. BLOCKERS AND OPEN QUESTIONS
+B01 Confluence Configuration Group Changes lessons learned: access unavailable as of Nov 30; user contacted access approver. Review when available, including March 2022 history.
+B02 Actual August workbook contents not yet inspected.
+B03 Successful-change population and full configuration history not yet located.
+B04 Maximo source and field definitions unknown.
+B05 Confirm operational definition, detection method and recovery criteria for lost push schedule.
+B06 Determine whether failures cluster by change batch, hardware or network.
+B07 Verify current source availability, historical retention and data access; EDW access status for this assignment not confirmed.
+B08 Establish whether November missing intervals are confirmed schedule losses.
+B09 Determine remediation outcomes, remote recovery rates and truck-roll linkage.
+B10 Confirm whether all pending ES4e meters face comparable configuration changes.
+
+12. IMMEDIATE NEXT STEPS
+1. Inspect August Excel columns and data quality.
+2. Inspect existing Alltown parquet schema for reusable attributes.
+3. Locate Maximo purchase and installation date data.
+4. Revisit MTRInfo_query and event query SQL.
+5. Locate configuration-change logs and comparison population in parallel.
+First milestone: a traceable enriched affected-meter dataset, with missing dependencies explicitly recorded.
+
+13. LIVING RESEARCH LOG AND GOVERNANCE
+For every new finding record: ID, date, question, source, population/time window, method, result, uncertainty, evidence status, business implication, next action. Evidence tags: OBSERVED, DOCUMENTED BUSINESS REQUEST, HYPOTHESIS, VALIDATED FINDING, UNKNOWN. No validated statistical findings as of v0.1.
+Maintain a feature/source register, decision log, open-question register and analysis results in subsequent versions. Preserve earlier findings and explicitly record corrections. Promote verified cross-process insights to the AMS master knowledge base and verified report details to the reporting inventory. Keep this assignment's detailed analysis here. Do not store credentials, customer identifiers or confidential raw records in this reference; use approved internal storage for research data.
+
+14. SOURCE REGISTER
+S01 Edmundo email, Nov 25, 2026, screenshots supplied Nov 30.
+S02 Steve email, Nov 25, 2026, missing intervals list, screenshots supplied Nov 30.
+S03 AMS_Operations_Knowledge_Base_v0_8.txt — especially sections 12–15, v0.4–v0.6 supporting-query reviews, sections 20–23.
+S04 Self_Checks_Script_Logic_and_Concerns_v0_1.txt — sections 2–4.
+S05 AMS_Reporting_and_Process_Inventory_v0_1.txt — categories A–E.
+S06 Configuration Group Changes Confluence page — referenced but not accessed.
+S07 August workbook S4E LOST PUSH SCHEDULE.xlsx — referenced but not inspected.
+
+CHANGE LOG
+v0.1 | 2026-11-30 | Created standalone research reference from assignment email, AMS documentation and proposed methodology. No empirical analysis performed. All candidate risk factors remain hypotheses.
+======================================================================
