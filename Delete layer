@@ -1,86 +1,53 @@
+
 with mtr as (
-  select /*+ materialize */ distinct
-         m.meterno,
-         m.meterid,
-         trim(upper(g.name)) as config_group
-  from centralservices.vw_meters m
-  join centralservices.endpoints ep on m.meterid = ep.meterid
-  left join centralservices.groups g on ep.configurationgroupid = g.groupid
-  join centralservices.vw_endpointmodels epm on ep.hwmodelid = epm.endpointmodelid
-  where upper(epm.name) like '%S4E%'
+  select column_value meterno
+  from table(sys.odcivarchar2list(
+    /* paste list here */
+  ))
 ),
 reconfig as (
   select /*+ materialize */
          m.meterno,
-         count(*) n_reconfig,
-         sum(case when cr.response like '%0000%' then 1 else 0 end) n_crc0000,
-         min(cl.issued) first_reconfig,
          min(case when cr.response like '%0000%' then cl.issued end) first_crc0000
-  from mtr m
+  from mtr
+  join centralservices.vw_meters m on m.meterno = mtr.meterno
   join centralservices.vw_endpoints e on e.meterid = m.meterid
   join centralservices.vw_commandlog cl on cl.endpointid = e.endpointid
   left join centralservices.vw_commandresponse cr on cr.commandlogid = cl.commandlogid
   where cl.commandtypeid = 183
     and cl.issued >= date '2026-07-01'
   group by m.meterno
+),
+mid as (
+  select r.meterno,
+         count(distinct trunc(d.datetime)) midnight_days_after,
+         max(d.datetime) last_midnight
+  from reconfig r
+  join centralservices.vw_mr_dly_readsextract d
+    on d.meter = r.meterno
+   and d.datetime > r.first_crc0000
+   and d.datetime >= date '2026-07-01'
+  where r.first_crc0000 is not null
+  group by r.meterno
+),
+ints as (
+  select r.meterno,
+         count(distinct trunc(i.intervalstartdate)) interval_days_after,
+         max(i.intervalstartdate) last_interval
+  from reconfig r
+  join centralservices.amsmeters_vw am on am.meterno = r.meterno
+  join centralservices.vw_intervaldata i
+    on i.endpointid = am.endpointid
+   and i.intervalstartdate > r.first_crc0000
+   and i.intervalstartdate >= date '2026-07-01'
+  where r.first_crc0000 is not null
+  group by r.meterno
 )
 select mtr.meterno,
-       mtr.config_group,
-       case when mtr.config_group like '%S4E GROUP B%' then 'Y' else 'N' end moved,
-       case when r.meterno is not null then 'Y' else 'N' end had_reconfig,
-       r.n_reconfig,
-       r.n_crc0000,
-       r.first_reconfig,
-       r.first_crc0000
+       nvl(i.interval_days_after, 0) interval_days_after,
+       i.last_interval,
+       nvl(md.midnight_days_after, 0) midnight_days_after,
+       md.last_midnight
 from mtr
-left join reconfig r on r.meterno = mtr.meterno;
-
-
-
-crc_list = run1.loc[run1['N_CRC0000'] > 0, 'METERNO'].tolist()
-print(len(crc_list))
-print(",\n".join(f"'{m}'" for m in crc_list))
-
-
-import numpy as np
-
-df = run1.merge(run2, on='METERNO', how='left')
-df[['INTERVAL_DAYS_AFTER', 'MIDNIGHT_DAYS_AFTER']] = df[['INTERVAL_DAYS_AFTER', 'MIDNIGHT_DAYS_AFTER']].fillna(0)
-
-crc = df['N_CRC0000'].fillna(0) > 0
-moved = df['MOVED'].eq('Y')
-had = df['HAD_RECONFIG'].eq('Y')
-
-df['LABEL'] = np.select(
-    [crc & (df['INTERVAL_DAYS_AFTER'] > 0) & (df['MIDNIGHT_DAYS_AFTER'] == 0),
-     crc & (df['MIDNIGHT_DAYS_AFTER'] > 0),
-     crc,
-     moved & had,
-     moved],
-    ['lost_push', 'crc0000_midnight_ok', 'crc0000_no_data',
-     'healthy', 'groupb_no_reconfig_found'],
-    default='not_yet_moved')
-
-df.groupby(['CONFIG_GROUP', 'LABEL']).size()
-
-
-import numpy as np
-
-df = run1.merge(run2, on='METERNO', how='left')
-df[['INTERVAL_DAYS_AFTER', 'MIDNIGHT_DAYS_AFTER']] = df[['INTERVAL_DAYS_AFTER', 'MIDNIGHT_DAYS_AFTER']].fillna(0)
-
-crc = df['N_CRC0000'].fillna(0) > 0
-moved = df['MOVED'].eq('Y')
-had = df['HAD_RECONFIG'].eq('Y')
-
-df['LABEL'] = np.select(
-    [crc & (df['INTERVAL_DAYS_AFTER'] > 0) & (df['MIDNIGHT_DAYS_AFTER'] == 0),
-     crc & (df['MIDNIGHT_DAYS_AFTER'] > 0),
-     crc,
-     moved & had,
-     moved],
-    ['lost_push', 'crc0000_midnight_ok', 'crc0000_no_data',
-     'healthy', 'groupb_no_reconfig_found'],
-    default='not_yet_moved')
-
-df.groupby(['CONFIG_GROUP', 'LABEL']).size()
+left join mid md on md.meterno = mtr.meterno
+left join ints i on i.meterno = mtr.meterno;
