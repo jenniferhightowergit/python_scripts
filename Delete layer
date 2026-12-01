@@ -1,23 +1,13 @@
-import sys
-import importlib.util
-from pathlib import Path
-
-amslib_path = Path(
-    r"C:\Users\UMUE\Documents\amslib\amslib"
+select ct.commandtypeid, ct.name command, csc.name status, count(*) n
+from centralservices.meters m
+join centralservices.endpoints ep on m.meterid = ep.meterid
+join centralservices.commandlog cl on ep.endpointid = cl.endpointid
+join centralservices.commandtypes ct on cl.commandtypeid = ct.commandtypeid
+left join centralservices.commandssent cs on cl.commandlogid = cs.commandlogid
+left join centralservices.commandstatuscodes csc on cs.commandstatuscodeid = csc.commandstatuscodeid
+where m.meterno in (
+  -- paste the list here
 )
-
-sys.path.insert(0, str(amslib_path))
-
-file_path = (
-    amslib_path
-    / "amslib"
-    / "command_center"
-    / "config_groups.py"
-)
-
-spec = importlib.util.spec_from_file_location(
-    "config_groups", file_path
-)
-
-config_groups = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(config_groups)
+and cl.issued >= date '2026-07-01'
+group by ct.commandtypeid, ct.name, csc.name
+order by n desc;
