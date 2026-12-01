@@ -1,1 +1,17 @@
-Get-ChildItem C:\Users\UMUE -Directory -Recurse -Force -Filter .git -ErrorAction SilentlyContinue | Select FullName
+from pathlib import Path
+
+path = Path(r'C:\Users\UMUE\Documents\amslib')
+
+for file in path.rglob('config_groups.py'):
+    print(file)
+
+for file in path.rglob('pyproject.toml'):
+    print(file)
+
+for file in path.rglob('setup.py'):
+    print(file)
+
+import sys
+
+print(sys.executable)
+
