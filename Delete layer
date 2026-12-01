@@ -1,240 +1,86 @@
-# %% ------------------------------------------------------------------
-# Wichita Falls heatmap — optimized rewrite
-#
-# What changed vs. the original:
-#   1. ONE DuckDB connection for the whole script (no re-scanning pandas frames)
-#   2. ALLTown parquet is read lazily with only the 9 columns we need
-#      (no SELECT * -> .df() of the whole file)
-#   3. ALLTown is deduped to the latest revisionid per meter BEFORE joining
-#      (multiple revisions per meter = row fan-out that DISTINCT had to clean up)
-#   4. Oracle pull: dropped the 3 unused LEFT JOINs, raised arraysize from the
-#      driver default (100 rows per network round trip) to 50,000, and cached
-#      the result to parquet so reruns skip Oracle entirely
-#   5. Join keys are normalized once (trim/upper/zip-as-text) instead of inside the join
-#   6. Output is written locally as CSV (fast), then copied to the share.
-#      Writing .xlsx straight to a network share with openpyxl is very slow.
-#
-# Every step prints its runtime + row count so you can see where time goes.
-# ---------------------------------------------------------------------
-import shutil
-import time
-from contextlib import contextmanager
-from pathlib import Path
-
-import duckdb
-import keyring
-import pandas as pd
-from sqlalchemy import create_engine, text
-
-# ---- settings -------------------------------------------------------
-ALLTOWN_PARQUET = r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\ALLTown.parquet"
-DGROUP_XLSX     = r"C:\Users\UMUE\Documents\ForMapping\ServiceCenters_Dgroups_Zip.xlsx"
-
-HW_CACHE        = Path(r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\cc_hardware.parquet")
-HW_CACHE_MAX_AGE_HRS = 24          # set to 0 to force a fresh Oracle pull
-
-OUT_NAME        = "for_heatmapping_WitchitaFalls2"
-LOCAL_OUT_DIR   = Path(r"C:\Users\UMUE\Documents\Ad Hocs\Witchita Falls map")
-SHARE_OUT_DIR   = Path(r"\\eucprdnas01\u_support\Tableau-reports\JenHightower")
-OUTPUT_FORMAT   = "csv"            # "csv" (fast) or "xlsx" (if Tableau must stay on Excel)
-
-# Optional: only process certain cities. None = whole system (same as before).
-CITY_FILTER = None                 # e.g. ["WICHITA FALLS"]
-
-# Manual zone/zip -> workgroup overrides (these win over the ranked mapping)
-OVERRIDES = [
-    ("DNE", "76112", "EDM"),
-    ("HEB", "76112", "EDM"),
-    ("BEN", "76112", "EDM"),
-]
+with mtr as (
+  select /*+ materialize */ distinct
+         m.meterno,
+         m.meterid,
+         trim(upper(g.name)) as config_group
+  from centralservices.vw_meters m
+  join centralservices.endpoints ep on m.meterid = ep.meterid
+  left join centralservices.groups g on ep.configurationgroupid = g.groupid
+  join centralservices.vw_endpointmodels epm on ep.hwmodelid = epm.endpointmodelid
+  where upper(epm.name) like '%S4E%'
+),
+reconfig as (
+  select /*+ materialize */
+         m.meterno,
+         count(*) n_reconfig,
+         sum(case when cr.response like '%0000%' then 1 else 0 end) n_crc0000,
+         min(cl.issued) first_reconfig,
+         min(case when cr.response like '%0000%' then cl.issued end) first_crc0000
+  from mtr m
+  join centralservices.vw_endpoints e on e.meterid = m.meterid
+  join centralservices.vw_commandlog cl on cl.endpointid = e.endpointid
+  left join centralservices.vw_commandresponse cr on cr.commandlogid = cl.commandlogid
+  where cl.commandtypeid = 183
+    and cl.issued >= date '2026-07-01'
+  group by m.meterno
+)
+select mtr.meterno,
+       mtr.config_group,
+       case when mtr.config_group like '%S4E GROUP B%' then 'Y' else 'N' end moved,
+       case when r.meterno is not null then 'Y' else 'N' end had_reconfig,
+       r.n_reconfig,
+       r.n_crc0000,
+       r.first_reconfig,
+       r.first_crc0000
+from mtr
+left join reconfig r on r.meterno = mtr.meterno;
 
 
-@contextmanager
-def step(name, table=None):
-    t0 = time.perf_counter()
-    yield
-    msg = f"{name:<28} {time.perf_counter() - t0:8.1f}s"
-    if table:
-        msg += f"   rows: {con.execute(f'SELECT count(*) FROM {table}').fetchone()[0]:,}"
-    print(msg)
+
+crc_list = run1.loc[run1['N_CRC0000'] > 0, 'METERNO'].tolist()
+print(len(crc_list))
+print(",\n".join(f"'{m}'" for m in crc_list))
 
 
-con = duckdb.connect()   # the only connection used in this script
+import numpy as np
+
+df = run1.merge(run2, on='METERNO', how='left')
+df[['INTERVAL_DAYS_AFTER', 'MIDNIGHT_DAYS_AFTER']] = df[['INTERVAL_DAYS_AFTER', 'MIDNIGHT_DAYS_AFTER']].fillna(0)
+
+crc = df['N_CRC0000'].fillna(0) > 0
+moved = df['MOVED'].eq('Y')
+had = df['HAD_RECONFIG'].eq('Y')
+
+df['LABEL'] = np.select(
+    [crc & (df['INTERVAL_DAYS_AFTER'] > 0) & (df['MIDNIGHT_DAYS_AFTER'] == 0),
+     crc & (df['MIDNIGHT_DAYS_AFTER'] > 0),
+     crc,
+     moved & had,
+     moved],
+    ['lost_push', 'crc0000_midnight_ok', 'crc0000_no_data',
+     'healthy', 'groupb_no_reconfig_found'],
+    default='not_yet_moved')
+
+df.groupby(['CONFIG_GROUP', 'LABEL']).size()
 
 
-# %% 1. ALLTown — lean read, one row per meter ---------------------------
-city_clause = ""
-if CITY_FILTER:
-    cities = ", ".join(f"'{c.upper()}'" for c in CITY_FILTER)
-    city_clause = f"WHERE upper(trim(city)) IN ({cities})"
+import numpy as np
 
-with step("alltown", "alltown"):
-    con.execute(f"""
-        CREATE OR REPLACE TEMP TABLE alltown AS
-        SELECT
-            trim(meterno)                          AS meterno,
-            left(trim(postal), 5)                  AS zip,
-            formno                                 AS form,
-            instratd                               AS INSTR_RATED,
-            upper(trim(op_area_cd))                AS op_area,
-            upper(trim(city))                      AS City,
-            try_cast(prem_lattitude AS DOUBLE)     AS latitude,
-            try_cast(prem_longitude AS DOUBLE)     AS longitude
-        FROM read_parquet('{ALLTOWN_PARQUET}')
-        {city_clause}
-        QUALIFY row_number() OVER (
-            PARTITION BY trim(meterno) ORDER BY revisionid DESC
-        ) = 1
-    """)
+df = run1.merge(run2, on='METERNO', how='left')
+df[['INTERVAL_DAYS_AFTER', 'MIDNIGHT_DAYS_AFTER']] = df[['INTERVAL_DAYS_AFTER', 'MIDNIGHT_DAYS_AFTER']].fillna(0)
 
+crc = df['N_CRC0000'].fillna(0) > 0
+moved = df['MOVED'].eq('Y')
+had = df['HAD_RECONFIG'].eq('Y')
 
-# %% 2. Service-center / dgroup mapping ---------------------------------
-with step("dgroup", "dgroup"):
-    dgroup_xl = pd.read_excel(DGROUP_XLSX, dtype={"Zip": str})
-    con.register("dgroup_xl", dgroup_xl)
-    con.register("overrides",
-                 pd.DataFrame(OVERRIDES, columns=["OpsAreaZone", "Zip", "WorkGroup"]))
+df['LABEL'] = np.select(
+    [crc & (df['INTERVAL_DAYS_AFTER'] > 0) & (df['MIDNIGHT_DAYS_AFTER'] == 0),
+     crc & (df['MIDNIGHT_DAYS_AFTER'] > 0),
+     crc,
+     moved & had,
+     moved],
+    ['lost_push', 'crc0000_midnight_ok', 'crc0000_no_data',
+     'healthy', 'groupb_no_reconfig_found'],
+    default='not_yet_moved')
 
-    con.execute("""
-        CREATE OR REPLACE TEMP TABLE dgroup AS
-        WITH exploded AS (
-            SELECT WorkGroup,
-                   upper(trim(OpsAreaZone)) AS OpsAreaZone,
-                   left(trim(Zip), 5)       AS Zip
-            FROM (
-                SELECT WorkGroup,
-                       unnest(string_split(OpsArea, '/')) AS OpsAreaZone,
-                       Zip
-                FROM dgroup_xl
-            )
-        ),
-        ranked AS (
-            SELECT OpsAreaZone, Zip, WorkGroup
-            FROM exploded
-            GROUP BY OpsAreaZone, Zip, WorkGroup
-            QUALIFY row_number() OVER (
-                PARTITION BY OpsAreaZone, Zip
-                ORDER BY count(*) DESC, WorkGroup
-            ) = 1
-        )
-        SELECT r.* FROM ranked r
-        ANTI JOIN overrides o USING (OpsAreaZone, Zip)
-        UNION ALL
-        SELECT OpsAreaZone, Zip, WorkGroup FROM overrides
-    """)
-
-
-# %% 3. Hardware from Oracle (cached) -----------------------------------
-def cache_is_fresh():
-    if not HW_CACHE.exists() or HW_CACHE_MAX_AGE_HRS <= 0:
-        return False
-    age_hrs = (time.time() - HW_CACHE.stat().st_mtime) / 3600
-    return age_hrs < HW_CACHE_MAX_AGE_HRS
-
-
-with step("cc_hardware (oracle/cache)"):
-    if not cache_is_fresh():
-        conn_string = keyring.get_password("edw_sqlalchemy", "connection_string")
-        # arraysize = rows fetched per round trip. Driver default is 100,
-        # which means tens of thousands of network trips for a full meter pull.
-        engine = create_engine(conn_string, arraysize=50_000)
-
-        query = text("""
-            SELECT DISTINCT
-                   m.meterno,
-                   epm.name AS hardware_model,
-                   m.class
-            FROM centralservices.vw_meters m
-            JOIN centralservices.vw_endpoints ep
-              ON m.meterid = ep.meterid
-            JOIN centralservices.vw_endpointmodels epm
-              ON ep.hwmodelid = epm.endpointmodelid
-        """)
-        with engine.connect() as sql_connection:
-            cc_hardware = pd.read_sql(query, sql_connection)
-        cc_hardware.columns = cc_hardware.columns.str.lower()
-
-        con.register("cc_hardware_df", cc_hardware)
-        con.execute(f"COPY cc_hardware_df TO '{HW_CACHE}' (FORMAT parquet)")
-        con.unregister("cc_hardware_df")
-        print("   pulled fresh from Oracle")
-    else:
-        print("   using cached parquet")
-
-    con.execute(f"""
-        CREATE OR REPLACE TEMP TABLE cc_hardware AS
-        SELECT trim(meterno) AS meterno, hardware_model, class
-        FROM read_parquet('{HW_CACHE}')
-    """)
-
-
-# %% 4. Assets ----------------------------------------------------------
-with step("assets", "assets"):
-    con.execute("""
-        CREATE OR REPLACE TEMP TABLE assets AS
-        SELECT
-            c.Zip            AS ops_zip,
-            a.zip            AS alltown_zip,
-            a.meterno,
-            b.hardware_model,
-            a.form,
-            b.class,
-            a.INSTR_RATED,
-            a.op_area        AS alltown_ops_area,
-            c.OpsAreaZone,
-            c.WorkGroup,
-            a.City,
-            a.latitude,
-            a.longitude
-        FROM alltown a
-        JOIN cc_hardware b USING (meterno)
-        LEFT JOIN dgroup c
-               ON a.op_area = c.OpsAreaZone
-              AND a.zip     = c.Zip
-    """)
-
-# quick check that used to be its own cell
-print("   meters with no WorkGroup:",
-      con.execute("SELECT count(*) FROM assets WHERE WorkGroup IS NULL").fetchone()[0])
-
-
-# %% 5. ~1-mile grid for the heatmap ------------------------------------
-with step("for_heatmapping", "for_heatmapping"):
-    con.execute("""
-        CREATE OR REPLACE TEMP TABLE for_heatmapping AS
-        WITH params AS (
-            SELECT
-                69.0                                  AS mi_per_deg_lat,  -- 1 deg lat ~ 69 mi
-                69.0 * cos(radians(avg(latitude)))    AS mi_per_deg_lon   -- narrower by cos(lat)
-            FROM assets
-        )
-        SELECT
-            a.hardware_model,
-            a.form,
-            a.City,
-            floor(a.latitude  * p.mi_per_deg_lat) / p.mi_per_deg_lat AS grid_lat,
-            floor(a.longitude * p.mi_per_deg_lon) / p.mi_per_deg_lon AS grid_lon,
-            count(DISTINCT a.meterno)                                 AS meter_count
-        FROM assets a, params p
-        GROUP BY ALL
-    """)
-
-print(con.execute("SELECT * FROM for_heatmapping LIMIT 5").df())
-
-
-# %% 6. Write output ----------------------------------------------------
-with step("write output"):
-    local_path = LOCAL_OUT_DIR / f"{OUT_NAME}.{OUTPUT_FORMAT}"
-    if OUTPUT_FORMAT == "csv":
-        con.execute(f"COPY for_heatmapping TO '{local_path}' (HEADER, DELIMITER ',')")
-    else:
-        n = con.execute("SELECT count(*) FROM for_heatmapping").fetchone()[0]
-        if n > 1_048_575:
-            raise ValueError(f"{n:,} rows won't fit in one Excel sheet — use csv")
-        # xlsxwriter is much faster than pandas' default openpyxl
-        con.execute("SELECT * FROM for_heatmapping").df().to_excel(
-            local_path, index=False, engine="xlsxwriter")
-
-    # one bulk file copy to the share instead of writing cell-by-cell over the network
-    shutil.copy2(local_path, SHARE_OUT_DIR / local_path.name)
-    print(f"   wrote {local_path.name} -> {SHARE_OUT_DIR}")
+df.groupby(['CONFIG_GROUP', 'LABEL']).size()
