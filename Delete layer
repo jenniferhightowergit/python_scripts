@@ -1,13 +1,59 @@
-select ct.commandtypeid, ct.name command, csc.name status, count(*) n
-from centralservices.meters m
-join centralservices.endpoints ep on m.meterid = ep.meterid
-join centralservices.commandlog cl on ep.endpointid = cl.endpointid
-join centralservices.commandtypes ct on cl.commandtypeid = ct.commandtypeid
-left join centralservices.commandssent cs on cl.commandlogid = cs.commandlogid
-left join centralservices.commandstatuscodes csc on cs.commandstatuscodeid = csc.commandstatuscodeid
-where m.meterno in (
-  -- paste the list here
+with mtr as (
+  select column_value meterno
+  from table(sys.odcivarchar2list(
+    '115181168LG','107257704LG' /* , ...rest of your list */
+  ))
+),
+reconfig as (   -- 183 commands and CRC 0000
+  select m.meterno,
+         count(*) n_reconfig,
+         sum(case when cr.response like '%0000%' then 1 else 0 end) n_crc0000,
+         min(cl.issued) first_reconfig,
+         min(case when cr.response like '%0000%' then cl.issued end) first_crc0000
+  from mtr
+  join centralservices.vw_meters m on m.meterno = mtr.meterno
+  join centralservices.vw_endpoints e on e.meterid = m.meterid
+  join centralservices.vw_commandlog cl on cl.endpointid = e.endpointid
+  left join centralservices.vw_commandresponse cr on cr.commandlogid = cl.commandlogid
+  where cl.commandtypeid = 183
+    and cl.issued >= date '2026-07-01'
+  group by m.meterno
+),
+mid as (        -- midnight reads after first CRC 0000
+  select r.meterno,
+         count(distinct trunc(d.datetime)) midnight_days_after,
+         max(d.datetime) last_midnight
+  from reconfig r
+  join centralservices.vw_mr_dly_readsextract d
+    on d.meter = r.meterno
+   and d.datetime > r.first_crc0000
+  group by r.meterno
+),
+ints as (       -- interval days after first CRC 0000
+  select r.meterno,
+         count(distinct trunc(i.intervalstartdate)) interval_days_after,
+         max(i.intervalstartdate) last_interval
+  from reconfig r
+  join centralservices.amsmeters_vw am on am.meterno = r.meterno
+  join centralservices.vw_intervaldata i
+    on i.endpointid = am.endpointid
+   and i.intervalstartdate > r.first_crc0000
+  group by r.meterno
 )
-and cl.issued >= date '2026-07-01'
-group by ct.commandtypeid, ct.name, csc.name
-order by n desc;
+select mtr.meterno,
+       r.n_reconfig, r.n_crc0000, r.first_reconfig, r.first_crc0000,
+       nvl(i.interval_days_after, 0) interval_days_after, i.last_interval,
+       nvl(md.midnight_days_after, 0) midnight_days_after, md.last_midnight,
+       case
+         when r.meterno is null then 'no_reconfig_found'
+         when r.n_crc0000 = 0 then 'healthy'
+         when nvl(i.interval_days_after,0) > 0
+          and nvl(md.midnight_days_after,0) = 0 then 'lost_push'
+         when nvl(md.midnight_days_after,0) > 0 then 'crc0000_midnight_ok'
+         else 'crc0000_no_data'
+       end label
+from mtr
+left join reconfig r on r.meterno = mtr.meterno
+left join mid md on md.meterno = mtr.meterno
+left join ints i on i.meterno = mtr.meterno
+order by label, mtr.meterno;
