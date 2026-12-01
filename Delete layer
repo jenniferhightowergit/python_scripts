@@ -1,17 +1,23 @@
+import sys
+import importlib.util
 from pathlib import Path
 
-path = Path(r'C:\Users\UMUE\Documents\amslib')
+amslib_path = Path(
+    r"C:\Users\UMUE\Documents\amslib\amslib"
+)
 
-for file in path.rglob('config_groups.py'):
-    print(file)
+sys.path.insert(0, str(amslib_path))
 
-for file in path.rglob('pyproject.toml'):
-    print(file)
+file_path = (
+    amslib_path
+    / "amslib"
+    / "command_center"
+    / "config_groups.py"
+)
 
-for file in path.rglob('setup.py'):
-    print(file)
+spec = importlib.util.spec_from_file_location(
+    "config_groups", file_path
+)
 
-import sys
-
-print(sys.executable)
-
+config_groups = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(config_groups)
