@@ -1,106 +1,13 @@
-from sqlalchemy import text
+from scipy.stats import mannwhitneyu, chi2_contingency
 
-# study list: your two lists + change date
-grp = pd.concat([
-    pd.DataFrame({'METERNO': pd.Series(meters).astype(str).str.strip(),  'AFFECTED_FLAG': 'affected'}),
-    pd.DataFrame({'METERNO': pd.Series(meters2).astype(str).str.strip(), 'AFFECTED_FLAG': 'unaffected'})
-]).drop_duplicates('METERNO')
-grp = grp.merge(analysis[['METERNO', 'FIRST_RECONFIG']].drop_duplicates('METERNO'), on='METERNO', how='left')
+# Is the age difference real?
+a = assets.loc[assets['AFFECTED_FLAG'].eq('affected'), 'AGE_PURCHASE_YRS'].dropna()
+u = assets.loc[assets['AFFECTED_FLAG'].eq('unaffected'), 'AGE_PURCHASE_YRS'].dropna()
+print('age p-value:', mannwhitneyu(a, u).pvalue)
 
-study_pt = grp.rename(columns={'METERNO': 'meterno', 'AFFECTED_FLAG': 'affected_flag',
-                               'FIRST_RECONFIG': 'first_reconfig'})
+# Is cohort related to affected?
+ct = pd.crosstab(assets['COHORT'], assets['AFFECTED_FLAG'])
+print('cohort p-value:', chi2_contingency(ct)[1])
 
-query = """
-select p.meterno, p.affected_flag, p.first_reconfig,
-       m.serialnumber,
-       epm.name hardware_model,
-       sc.name status,
-       m.form, m.class, m.meterpgmcd,
-       m.firmwareversion meter_fw,
-       ep.firmwareversion endpoint_fw,
-       edp.initialdiscovereddate,
-       edp.initialinstalldate,
-       vmd.purchase_year,
-       vmd.hardware_version,
-       vmd.meter_config_effective_date,
-       va.serialnum mx_serialnum,
-       va.assetnum,
-       va.cg_purchasedate,
-       mt.packingslipnum,
-       rfp.dcwversion, rfp.path,
-       gps.latitude, gps.longitude,
-       c.name collector,
-       bn_m.meterno bn_meterno
-from ORA$PTT_STUDY p
-join centralservices.vw_meters m on m.meterno = p.meterno
-join centralservices.endpoints ep on m.meterid = ep.meterid
-join centralservices.vw_endpointmodels epm on ep.hwmodelid = epm.endpointmodelid
-left join centralservices.vw_statuscodes sc on ep.statuscodeid = sc.statuscodeid
-left join centralservices.vw_endpointdeploymentstats edp on ep.endpointid = edp.endpointid
-left join centralservices.vw_servicelocations sl on m.servicelocationid = sl.servicelocationid
-left join centralservices.vw_gpslocations gps on sl.gpslocationid = gps.gpslocationid
-left join centralservices.vw_rfendpointproperties rfp on ep.endpointid = rfp.endpointid
-left join centralservices.vw_collectors c on ep.spuid = c.collectorid
-left join wacsmdms.vw_metering_device vmd on vmd.mr_mdvc_number = m.meterno
-left join centralservices.vw_endpoints bn_ep on rfp.bestneighborendpointid = bn_ep.endpointid
-left join centralservices.vw_meters bn_m on bn_ep.meterid = bn_m.meterid
-left join mxrads.vw_asset va on va.serialnum = replace(m.meterno, 'LG', '')
-left join mscrads.matrectrans mt on va.cg_matrectransid = mt.matrectransid
-"""
-
-with edw_alchemy_engine.connect() as sql_connection:
-    sql_connection.execute(text("""
-        create private temporary table ORA$PTT_STUDY (
-            meterno varchar2(20),
-            affected_flag varchar2(20),
-            first_reconfig date
-        ) on commit preserve definition
-    """))
-    sql_connection.execute(
-        text("insert into ORA$PTT_STUDY (meterno, affected_flag, first_reconfig) "
-             "values (:meterno, :affected_flag, :first_reconfig)"),
-        study_pt.to_dict('records')
-    )
-    assets = pd.read_sql(text(query), sql_connection)
-
-assets.columns = assets.columns.str.upper()
-
-
-
-
-print(len(assets), assets['METERNO'].nunique())          # duplicates?
-print(assets.groupby('AFFECTED_FLAG')[['CG_PURCHASEDATE', 'PACKINGSLIPNUM', 'INITIALINSTALLDATE']]
-            .apply(lambda x: x.notna().mean()))          # match rates
-
-
-
-
-assets = assets.drop_duplicates('METERNO')
-yrs = lambda a, b: (a - b).dt.days / 365.25
-assets['AGE_PURCHASE_YRS'] = yrs(assets['FIRST_RECONFIG'], assets['CG_PURCHASEDATE'])
-assets['AGE_INSTALL_YRS']  = yrs(assets['FIRST_RECONFIG'], assets['INITIALINSTALLDATE'])
-
-
-
-
-ser = assets['MX_SERIALNUM'].astype(str)
-for n in range(2, 8):
-    pref = ser.str[:n]
-    per_slip = assets.assign(P=pref).groupby('PACKINGSLIPNUM')['P'].nunique()
-    print(n, 'prefixes:', pref.nunique(), '| slips with 1 prefix:', round((per_slip == 1).mean(), 2))
-
-
-
-# H01: are affected meters older?
-assets.groupby('AFFECTED_FLAG')[['AGE_PURCHASE_YRS', 'AGE_INSTALL_YRS']].median()
-
-# H02: lost push rate by cohort (set N from the loop above)
-N = 4
-assets['COHORT'] = ser.str[:N]
-(pd.crosstab(assets['COHORT'], assets['AFFECTED_FLAG'], margins=True)
-   .assign(PCT_AFFECTED=lambda t: (t['affected'] / t['All']).round(2)))
-
-
-
-
-
+# Is cohort just age?
+assets.groupby('COHORT')['AGE_PURCHASE_YRS'].median()
