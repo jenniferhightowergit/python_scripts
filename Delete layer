@@ -1,14 +1,5 @@
-run1.columns = run1.columns.str.upper()
-
-cutoff = pd.Timestamp('2026-07-01')
-status = run1['STATUS'].str.upper()
-
-dead_before = (status.eq('INVENTORY')
-               & (run1['LASTSTATUSCHANGED'] < cutoff)
-               & run1['HAD_RECONFIG'].eq('N'))
-
-analysis = run1[~dead_before].copy()
-analysis['REMOVED_AFTER_JUL1'] = analysis['STATUS'].str.upper().eq('INVENTORY')
-
-print(len(run1), '->', len(analysis))
-print(analysis['STATUS'].value_counts())
+crc = (analysis.loc[analysis['N_CRC0000'] > 0, ['METERNO', 'FIRST_CRC0000']]
+               .dropna()
+               .drop_duplicates('METERNO')
+               .rename(columns={'METERNO': 'meterno', 'FIRST_CRC0000': 'first_crc0000'}))
+print(len(crc))
