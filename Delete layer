@@ -1,13 +1,11 @@
-from scipy.stats import mannwhitneyu, chi2_contingency
+import statsmodels.formula.api as smf
 
-# Is the age difference real?
-a = assets.loc[assets['AFFECTED_FLAG'].eq('affected'), 'AGE_PURCHASE_YRS'].dropna()
-u = assets.loc[assets['AFFECTED_FLAG'].eq('unaffected'), 'AGE_PURCHASE_YRS'].dropna()
-print('age p-value:', mannwhitneyu(a, u).pvalue)
+m = assets.dropna(subset=['AGE_PURCHASE_YRS']).copy()
+m['Y'] = m['AFFECTED_FLAG'].eq('affected').astype(int)
 
-# Is cohort related to affected?
-ct = pd.crosstab(assets['COHORT'], assets['AFFECTED_FLAG'])
-print('cohort p-value:', chi2_contingency(ct)[1])
+# group tiny cohorts so the model is stable
+counts = m['COHORT'].value_counts()
+m['COHORT_G'] = m['COHORT'].where(m['COHORT'].map(counts) >= 10, 'OTHER')
 
-# Is cohort just age?
-assets.groupby('COHORT')['AGE_PURCHASE_YRS'].median()
+model = smf.logit('Y ~ AGE_PURCHASE_YRS + C(COHORT_G)', data=m).fit()
+print(model.summary())
