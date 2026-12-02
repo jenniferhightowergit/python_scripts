@@ -1,5 +1,12 @@
-crc = (analysis.loc[analysis['N_CRC0000'] > 0, ['METERNO', 'FIRST_CRC0000']]
-               .dropna()
-               .drop_duplicates('METERNO')
-               .rename(columns={'METERNO': 'meterno', 'FIRST_CRC0000': 'first_crc0000'}))
-print(len(crc))
+select p.meterno,
+       cl.commandtypeid,
+       sum(case when cl.issued <  p.first_reconfig then 1 else 0 end) n_before,
+       sum(case when cl.issued >= p.first_reconfig then 1 else 0 end) n_after
+from ORA$PTT_STUDY p
+join centralservices.vw_meters m on m.meterno = p.meterno
+join centralservices.vw_endpoints e on e.meterid = m.meterid
+join centralservices.vw_commandlog cl on cl.endpointid = e.endpointid
+where cl.commandtypeid in (129, 139)
+  and cl.issued >= p.first_reconfig - 90
+  and cl.issued >= date '2026-04-01'
+group by p.meterno, cl.commandtypeid;
