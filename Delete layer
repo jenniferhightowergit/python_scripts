@@ -1,3 +1,16 @@
+from sqlalchemy import text
+
+conn_string = keyring.get_password('edw_sqlalchemy', 'connection_string')
+edw_alchemy_engine = create_engine(conn_string)
+
+# lost push + healthy sample, with each meter's change date
+study_pt = (study[['METERNO', 'FIRST_RECONFIG']]
+              .dropna()
+              .drop_duplicates('METERNO')
+              .rename(columns={'METERNO': 'meterno', 'FIRST_RECONFIG': 'first_reconfig'}))
+print(len(study_pt))
+
+query = """
 select p.meterno,
        cl.commandtypeid,
        sum(case when cl.issued <  p.first_reconfig then 1 else 0 end) n_before,
@@ -9,4 +22,24 @@ join centralservices.vw_commandlog cl on cl.endpointid = e.endpointid
 where cl.commandtypeid in (129, 139)
   and cl.issued >= p.first_reconfig - 90
   and cl.issued >= date '2026-04-01'
-group by p.meterno, cl.commandtypeid;
+group by p.meterno, cl.commandtypeid
+"""
+
+with edw_alchemy_engine.connect() as sql_connection:
+    # 1. create the temp table
+    sql_connection.execute(text("""
+        create private temporary table ORA$PTT_STUDY (
+            meterno varchar2(20),
+            first_reconfig date
+        ) on commit preserve definition
+    """))
+    # 2. load the meters
+    sql_connection.execute(
+        text("insert into ORA$PTT_STUDY (meterno, first_reconfig) values (:meterno, :first_reconfig)"),
+        study_pt.to_dict('records')
+    )
+    # 3. run the query (same connection)
+    check_before_after_split = pd.read_sql(text(query), sql_connection)
+
+check_before_after_split.columns = check_before_after_split.columns.str.upper()
+check_before_after_split.head()
