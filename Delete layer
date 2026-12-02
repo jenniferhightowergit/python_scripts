@@ -1,11 +1,21 @@
-import statsmodels.formula.api as smf
-
-m = assets.dropna(subset=['AGE_PURCHASE_YRS']).copy()
-m['Y'] = m['AFFECTED_FLAG'].eq('affected').astype(int)
-
-# group tiny cohorts so the model is stable
-counts = m['COHORT'].value_counts()
-m['COHORT_G'] = m['COHORT'].where(m['COHORT'].map(counts) >= 10, 'OTHER')
-
-model = smf.logit('Y ~ AGE_PURCHASE_YRS + C(COHORT_G)', data=m).fit()
-print(model.summary())
+SELECT DISTINCT
+    EVENTTYPEID,
+    NAME AS EVENT_TYPE
+FROM CENTRALSERVICES.EVENTTYPES
+WHERE REGEXP_LIKE(
+    NAME,
+    'outage|power down|power fail|power restor'
+    || '|last gasp|first breath'
+    || '|battery|capacitor'
+    || '|clock|sync|time correction|time adjust'
+    || '|self.?check|self.?test'
+    || '|hardware|ram failure|rtos'
+    || '|reset|reboot|firmware',
+    'i'
+)
+OR EVENTTYPEID IN (
+    3, 4, 401, 1010, 1312,
+    2044, 2146, 2042,
+    5344, 5345, 5379, 6612
+)
+ORDER BY EVENTTYPEID;
