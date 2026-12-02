@@ -1,61 +1,106 @@
 from sqlalchemy import text
 
-# 1. Build the study list from your two meter lists
+# study list: your two lists + change date
 grp = pd.concat([
     pd.DataFrame({'METERNO': pd.Series(meters).astype(str).str.strip(),  'AFFECTED_FLAG': 'affected'}),
     pd.DataFrame({'METERNO': pd.Series(meters2).astype(str).str.strip(), 'AFFECTED_FLAG': 'unaffected'})
 ]).drop_duplicates('METERNO')
+grp = grp.merge(analysis[['METERNO', 'FIRST_RECONFIG']].drop_duplicates('METERNO'), on='METERNO', how='left')
 
-# attach each meter's change date
-dates = analysis[['METERNO', 'FIRST_RECONFIG']].drop_duplicates('METERNO')
-grp = grp.merge(dates, on='METERNO', how='left')
+study_pt = grp.rename(columns={'METERNO': 'meterno', 'AFFECTED_FLAG': 'affected_flag',
+                               'FIRST_RECONFIG': 'first_reconfig'})
 
-print(grp['AFFECTED_FLAG'].value_counts())
-print('missing FIRST_RECONFIG:', grp['FIRST_RECONFIG'].isna().sum())
-
-study_pt = (grp.dropna(subset=['FIRST_RECONFIG'])[['METERNO', 'FIRST_RECONFIG']]
-               .rename(columns={'METERNO': 'meterno', 'FIRST_RECONFIG': 'first_reconfig'}))
-
-# 2. Query: 90 days before vs after each meter's change
 query = """
-select p.meterno,
-       cl.commandtypeid,
-       sum(case when cl.issued <  p.first_reconfig then 1 else 0 end) n_before,
-       sum(case when cl.issued >= p.first_reconfig then 1 else 0 end) n_after
+select p.meterno, p.affected_flag, p.first_reconfig,
+       m.serialnumber,
+       epm.name hardware_model,
+       sc.name status,
+       m.form, m.class, m.meterpgmcd,
+       m.firmwareversion meter_fw,
+       ep.firmwareversion endpoint_fw,
+       edp.initialdiscovereddate,
+       edp.initialinstalldate,
+       vmd.purchase_year,
+       vmd.hardware_version,
+       vmd.meter_config_effective_date,
+       va.serialnum mx_serialnum,
+       va.assetnum,
+       va.cg_purchasedate,
+       mt.packingslipnum,
+       rfp.dcwversion, rfp.path,
+       gps.latitude, gps.longitude,
+       c.name collector,
+       bn_m.meterno bn_meterno
 from ORA$PTT_STUDY p
 join centralservices.vw_meters m on m.meterno = p.meterno
-join centralservices.vw_endpoints e on e.meterid = m.meterid
-join centralservices.vw_commandlog cl on cl.endpointid = e.endpointid
-where cl.commandtypeid in (129, 139)
-  and cl.issued >= p.first_reconfig - 90
-  and cl.issued >= date '2026-04-01'
-group by p.meterno, cl.commandtypeid
+join centralservices.endpoints ep on m.meterid = ep.meterid
+join centralservices.vw_endpointmodels epm on ep.hwmodelid = epm.endpointmodelid
+left join centralservices.vw_statuscodes sc on ep.statuscodeid = sc.statuscodeid
+left join centralservices.vw_endpointdeploymentstats edp on ep.endpointid = edp.endpointid
+left join centralservices.vw_servicelocations sl on m.servicelocationid = sl.servicelocationid
+left join centralservices.vw_gpslocations gps on sl.gpslocationid = gps.gpslocationid
+left join centralservices.vw_rfendpointproperties rfp on ep.endpointid = rfp.endpointid
+left join centralservices.vw_collectors c on ep.spuid = c.collectorid
+left join wacsmdms.vw_metering_device vmd on vmd.mr_mdvc_number = m.meterno
+left join centralservices.vw_endpoints bn_ep on rfp.bestneighborendpointid = bn_ep.endpointid
+left join centralservices.vw_meters bn_m on bn_ep.meterid = bn_m.meterid
+left join mxrads.vw_asset va on va.serialnum = replace(m.meterno, 'LG', '')
+left join mscrads.matrectrans mt on va.cg_matrectransid = mt.matrectransid
 """
 
 with edw_alchemy_engine.connect() as sql_connection:
     sql_connection.execute(text("""
         create private temporary table ORA$PTT_STUDY (
             meterno varchar2(20),
+            affected_flag varchar2(20),
             first_reconfig date
         ) on commit preserve definition
     """))
     sql_connection.execute(
-        text("insert into ORA$PTT_STUDY (meterno, first_reconfig) values (:meterno, :first_reconfig)"),
+        text("insert into ORA$PTT_STUDY (meterno, affected_flag, first_reconfig) "
+             "values (:meterno, :affected_flag, :first_reconfig)"),
         study_pt.to_dict('records')
     )
-    ba = pd.read_sql(text(query), sql_connection)
+    assets = pd.read_sql(text(query), sql_connection)
 
-ba.columns = ba.columns.str.upper()
+assets.columns = assets.columns.str.upper()
 
-# 3. One row per meter, a column per command, zeros where no commands
-wide = ba.pivot_table(index='METERNO', columns='COMMANDTYPEID',
-                      values=['N_BEFORE', 'N_AFTER'], aggfunc='sum', fill_value=0)
-wide.columns = [f'{v}_{c}' for v, c in wide.columns]   # N_BEFORE_129, N_AFTER_139, ...
-wide = wide.reset_index()
 
-study_counts = grp.merge(wide, on='METERNO', how='left').fillna(0)
 
-# 4. Compare the two groups
-cols = ['N_BEFORE_129', 'N_AFTER_129', 'N_BEFORE_139', 'N_AFTER_139']
-cols = [c for c in cols if c in study_counts.columns]
-study_counts.groupby('AFFECTED_FLAG')[cols].agg(['median', 'mean'])
+
+print(len(assets), assets['METERNO'].nunique())          # duplicates?
+print(assets.groupby('AFFECTED_FLAG')[['CG_PURCHASEDATE', 'PACKINGSLIPNUM', 'INITIALINSTALLDATE']]
+            .apply(lambda x: x.notna().mean()))          # match rates
+
+
+
+
+assets = assets.drop_duplicates('METERNO')
+yrs = lambda a, b: (a - b).dt.days / 365.25
+assets['AGE_PURCHASE_YRS'] = yrs(assets['FIRST_RECONFIG'], assets['CG_PURCHASEDATE'])
+assets['AGE_INSTALL_YRS']  = yrs(assets['FIRST_RECONFIG'], assets['INITIALINSTALLDATE'])
+
+
+
+
+ser = assets['MX_SERIALNUM'].astype(str)
+for n in range(2, 8):
+    pref = ser.str[:n]
+    per_slip = assets.assign(P=pref).groupby('PACKINGSLIPNUM')['P'].nunique()
+    print(n, 'prefixes:', pref.nunique(), '| slips with 1 prefix:', round((per_slip == 1).mean(), 2))
+
+
+
+# H01: are affected meters older?
+assets.groupby('AFFECTED_FLAG')[['AGE_PURCHASE_YRS', 'AGE_INSTALL_YRS']].median()
+
+# H02: lost push rate by cohort (set N from the loop above)
+N = 4
+assets['COHORT'] = ser.str[:N]
+(pd.crosstab(assets['COHORT'], assets['AFFECTED_FLAG'], margins=True)
+   .assign(PCT_AFFECTED=lambda t: (t['affected'] / t['All']).round(2)))
+
+
+
+
+
