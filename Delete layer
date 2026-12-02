@@ -1,78 +1,14 @@
-from sqlalchemy import text
+run1.columns = run1.columns.str.upper()
 
-# CRC 0000 meters from Run 1, with their first CRC date
-crc = (run1.loc[run1['n_crc0000'] > 0, ['meterno', 'first_crc0000']]
-           .dropna()
-           .drop_duplicates('meterno'))
-print(len(crc))
+cutoff = pd.Timestamp('2026-07-01')
+status = run1['STATUS'].str.upper()
 
-query2 = """
-with mid as (
-  select p.meterno,
-         count(distinct trunc(d.datetime)) midnight_days_after,
-         max(d.datetime) last_midnight
-  from ORA$PTT_CRC p
-  join centralservices.vw_mr_dly_readsextract d
-    on d.meter = p.meterno
-   and d.datetime > p.first_crc0000
-   and d.datetime >= date '2026-07-01'
-  group by p.meterno
-),
-ints as (
-  select p.meterno,
-         count(distinct trunc(i.intervalstartdate)) interval_days_after,
-         max(i.intervalstartdate) last_interval
-  from ORA$PTT_CRC p
-  join centralservices.amsmeters_vw am on am.meterno = p.meterno
-  join centralservices.vw_intervaldata i
-    on i.endpointid = am.endpointid
-   and i.intervalstartdate > p.first_crc0000
-   and i.intervalstartdate >= date '2026-07-01'
-  group by p.meterno
-)
-select p.meterno,
-       nvl(i.interval_days_after, 0) interval_days_after,
-       i.last_interval,
-       nvl(md.midnight_days_after, 0) midnight_days_after,
-       md.last_midnight
-from ORA$PTT_CRC p
-left join mid md on md.meterno = p.meterno
-left join ints i on i.meterno = p.meterno
-"""
+dead_before = (status.eq('INVENTORY')
+               & (run1['LASTSTATUSCHANGED'] < cutoff)
+               & run1['HAD_RECONFIG'].eq('N'))
 
-with edw_alchemy_engine.connect() as conn:
-    conn.execute(text("""
-        create private temporary table ORA$PTT_CRC (
-            meterno varchar2(20),
-            first_crc0000 date
-        ) on commit preserve definition
-    """))
-    conn.execute(
-        text("insert into ORA$PTT_CRC (meterno, first_crc0000) values (:meterno, :first_crc0000)"),
-        crc.to_dict('records')
-    )
-    run2 = pd.read_sql(text(query2), conn)
+analysis = run1[~dead_before].copy()
+analysis['REMOVED_AFTER_JUL1'] = analysis['STATUS'].str.upper().eq('INVENTORY')
 
-run2.head()
-
-
-import numpy as np
-
-df = run1.merge(run2, on='METERNO', how='left')
-df[['INTERVAL_DAYS_AFTER', 'MIDNIGHT_DAYS_AFTER']] = df[['INTERVAL_DAYS_AFTER', 'MIDNIGHT_DAYS_AFTER']].fillna(0)
-
-crc = df['N_CRC0000'].fillna(0) > 0
-moved = df['MOVED'].eq('Y')
-had = df['HAD_RECONFIG'].eq('Y')
-
-df['LABEL'] = np.select(
-    [crc & (df['INTERVAL_DAYS_AFTER'] > 0) & (df['MIDNIGHT_DAYS_AFTER'] == 0),
-     crc & (df['MIDNIGHT_DAYS_AFTER'] > 0),
-     crc,
-     moved & had,
-     moved],
-    ['lost_push', 'crc0000_midnight_ok', 'crc0000_no_data',
-     'healthy', 'groupb_no_reconfig_found'],
-    default='not_yet_moved')
-
-df.groupby(['CONFIG_GROUP', 'LABEL']).size()
+print(len(run1), '->', len(analysis))
+print(analysis['STATUS'].value_counts())
