@@ -1,21 +1,91 @@
 SELECT DISTINCT
     EVENTTYPEID,
-    NAME AS EVENT_TYPE
+    NAME AS EVENT_TYPE,
+    CASE
+        WHEN EVENTTYPEID = 6861
+            THEN 'SUPERCAPACITOR'
+
+        WHEN EVENTTYPEID IN (
+            3, 1010, 2129, 5093, 5167, 6375
+        ) THEN 'POWER_OUTAGE'
+
+        WHEN EVENTTYPEID = 2130
+            THEN 'MOMENTARY_OUTAGE'
+
+        WHEN EVENTTYPEID IN (
+            4, 5168, 6641
+        ) THEN 'POWER_RESTORE'
+
+        WHEN EVENTTYPEID IN (
+            1312, 2044, 2146, 5373, 5439, 6369
+        ) THEN 'LOW_BATTERY'
+
+        WHEN EVENTTYPEID IN (
+            1316, 5333, 3543
+        ) THEN 'BATTERY_RECOVERY'
+
+        WHEN EVENTTYPEID IN (
+            13, 1366
+        ) THEN 'TIME_SYNC'
+
+        WHEN EVENTTYPEID IN (
+            28, 1014, 1049, 2118, 5234
+        ) THEN 'TIME_ADJUSTMENT'
+
+        WHEN EVENTTYPEID IN (
+            1048, 1050, 1051, 2042, 3210,
+            4478, 5344, 5378, 5379
+        ) THEN 'CLOCK_ERROR'
+
+        WHEN EVENTTYPEID = 3200
+            THEN 'TIME_SYNC_ALERT'
+
+        WHEN EVENTTYPEID IN (
+            5343, 5345, 6612
+        ) THEN 'CLOCK_ERROR_CLEARED'
+
+        WHEN EVENTTYPEID IN (
+            2038, 6651
+        ) THEN 'SELF_CHECK_FAILURE'
+
+        WHEN EVENTTYPEID IN (
+            6634, 6649
+        ) THEN 'SELF_CHECK_RECOVERY'
+
+        WHEN EVENTTYPEID = 6648
+            THEN 'SELF_TEST_INITIATED'
+
+        WHEN EVENTTYPEID = 2039
+            THEN 'MEMORY_FAILURE'
+
+        WHEN EVENTTYPEID = 4529
+            THEN 'RTOS_EVENT'
+
+        WHEN EVENTTYPEID IN (
+            6, 8, 25, 2142, 6863, 6919
+        ) THEN 'SYSTEM_RESET'
+
+        WHEN EVENTTYPEID IN (
+            1042, 6855, 6870, 6920
+        ) THEN 'CONFIG_DATA_RESET'
+
+    END AS EVENT_BUCKET
+
 FROM CENTRALSERVICES.EVENTTYPES
-WHERE REGEXP_LIKE(
-    NAME,
-    'outage|power down|power fail|power restor'
-    || '|last gasp|first breath'
-    || '|battery|capacitor'
-    || '|clock|sync|time correction|time adjust'
-    || '|self.?check|self.?test'
-    || '|hardware|ram failure|rtos'
-    || '|reset|reboot|firmware',
-    'i'
+
+WHERE EVENTTYPEID IN (
+    3, 4, 6, 8, 13, 25, 28,
+    1010, 1014, 1042, 1048, 1049, 1050, 1051,
+    1312, 1316, 1366,
+    2038, 2039, 2042, 2044,
+    2118, 2129, 2130, 2142, 2146,
+    3200, 3210, 3543,
+    4478, 4529,
+    5093, 5167, 5168, 5234,
+    5333, 5343, 5344, 5345,
+    5373, 5378, 5379, 5439,
+    6369, 6375,
+    6612, 6634, 6641, 6648, 6649, 6651,
+    6855, 6861, 6863, 6870, 6919, 6920
 )
-OR EVENTTYPEID IN (
-    3, 4, 401, 1010, 1312,
-    2044, 2146, 2042,
-    5344, 5345, 5379, 6612
-)
-ORDER BY EVENTTYPEID;
+ORDER BY EVENT_BUCKET, EVENTTYPEID;
