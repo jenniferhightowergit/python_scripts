@@ -1,4 +1,9 @@
-t4b = grp[['METERNO', 'AFFECTED_FLAG']].merge(t.reset_index(), on='METERNO', how='left').fillna(0)
-outage_cols = [c for c in ['POWER_OUTAGE', 'MOMENTARY_OUTAGE'] if c in t4b]
-t4b['OUTAGES_PER_RESTORE'] = t4b[outage_cols].sum(axis=1) / t4b['POWER_RESTORE'].where(t4b['POWER_RESTORE'] > 0)
-t4b.groupby('AFFECTED_FLAG')['OUTAGES_PER_RESTORE'].median()
+m3 = assets[['METERNO', 'AFFECTED_FLAG', 'COHORT']].merge(
+        t4[['METERNO', 'RESTORE_NO_OUTAGE']], on='METERNO')            # <-- creates m3
+m3['Y'] = m3['AFFECTED_FLAG'].eq('affected').astype(int)
+m3['RESTORE_NO_OUTAGE'] = m3['RESTORE_NO_OUTAGE'].astype(int)
+vc = m3['COHORT'].value_counts()
+m3['COHORT_G'] = m3['COHORT'].where(m3['COHORT'].map(vc) >= 10, 'OTHER')
+
+model_r = smf.logit('Y ~ C(COHORT_G) + RESTORE_NO_OUTAGE', data=m3).fit(method='bfgs', maxiter=500)
+print(model_r.summary())
