@@ -1,9 +1,9 @@
-m3 = assets[['METERNO', 'AFFECTED_FLAG', 'COHORT']].merge(
-        t4[['METERNO', 'RESTORE_NO_OUTAGE']], on='METERNO')            # <-- creates m3
-m3['Y'] = m3['AFFECTED_FLAG'].eq('affected').astype(int)
-m3['RESTORE_NO_OUTAGE'] = m3['RESTORE_NO_OUTAGE'].astype(int)
-vc = m3['COHORT'].value_counts()
-m3['COHORT_G'] = m3['COHORT'].where(m3['COHORT'].map(vc) >= 10, 'OTHER')
+from scipy.stats import chi2
 
-model_r = smf.logit('Y ~ C(COHORT_G) + RESTORE_NO_OUTAGE', data=m3).fit(method='bfgs', maxiter=500)
-print(model_r.summary())
+model_c = smf.logit('Y ~ C(COHORT_G)', data=m3).fit(method='bfgs', maxiter=500, disp=0)   # <-- cohort only
+
+print(f"cohort only:            pseudo R2 = {model_c.prsquared:.3f}")
+print(f"cohort + restore/outage: pseudo R2 = {model_r.prsquared:.3f}")
+
+lr = 2 * (model_r.llf - model_c.llf)
+print(f"likelihood ratio test p = {chi2.sf(lr, df=1):.6f}")
