@@ -1,13 +1,53 @@
-query_tchk = """
+temp_types = pd.read_sql(text("""
+    select eventtypeid, name from centralservices.eventtypes
+    where upper(name) like '%TEMP%'
+"""), edw_alchemy_engine)                                            # small table, fast
+temp_types.columns = temp_types.columns.str.upper()
+
+temp_ids = ",".join(str(int(i)) for i in temp_types['EVENTTYPEID'])   # <-- literal list
+print(len(temp_types), "temperature event types")
+
+
+query_tchk = f"""
 select /*+ leading(p mtr e cc) use_nl(mtr e cc) */
-       et.eventtypeid, et.name, count(*) n, count(distinct p.meterno) meters
+       p.meterno, cc.eventtypeid, cc.eventdate
 from ORA$PTT_STUDY p
 join centralservices.meters mtr on mtr.meterno = p.meterno
 join centralservices.endpoints e on e.meterid = mtr.meterid
 join centralservices.vw_eventlog cc on cc.endpointid = e.endpointid
-join centralservices.eventtypes et on et.eventtypeid = cc.eventtypeid
 where cc.eventdate >= date '2025-01-01'
-  and upper(et.name) like '%TEMP%'
-group by et.eventtypeid, et.name
-order by n desc
+  and cc.eventtypeid in ({temp_ids})
 """
+
+with edw_alchemy_engine.connect() as sql_connection:
+    try:
+        sql_connection.execute(text("drop table ORA$PTT_STUDY"))
+    except Exception:
+        pass
+    sql_connection.execute(text("""
+        create private temporary table ORA$PTT_STUDY (
+            meterno varchar2(20), first_reconfig date
+        ) on commit preserve definition"""))
+    sql_connection.execute(
+        text("insert into ORA$PTT_STUDY (meterno, first_reconfig) values (:meterno, :first_reconfig)"),
+        study_pt.to_dict('records'))
+    temp_chk = pd.read_sql(text(query_tchk), sql_connection)          # <-- creates temp_chk
+
+temp_chk.columns = temp_chk.columns.str.upper()
+print(len(temp_chk))
+
+
+
+
+
+(temp_chk.merge(temp_types, on='EVENTTYPEID')
+         .groupby(['EVENTTYPEID', 'NAME'])
+         .agg(N=('METERNO', 'size'), METERS=('METERNO', 'nunique'))
+         .sort_values('N', ascending=False))
+
+
+
+
+
+
+
