@@ -1,36 +1,16 @@
-study_pt = grp[['METERNO', 'FIRST_RECONFIG']].rename(
-    columns={'METERNO': 'meterno', 'FIRST_RECONFIG': 'first_reconfig'})
+skipped = (st[st['INTERVALSTATUSID'].eq(4)]
+             .groupby('METERNO')['N_BEFORE'].sum()
+             .rename('N_BEFORE_SKIPPED').reset_index())
 
-with edw_alchemy_engine.connect() as sql_connection:
-    try:
-        sql_connection.execute(text("drop table ORA$PTT_STUDY"))
-    except Exception:
-        pass
-    sql_connection.execute(text("""
-        create private temporary table ORA$PTT_STUDY (
-            meterno varchar2(20), first_reconfig date
-        ) on commit preserve definition"""))
-    sql_connection.execute(
-        text("insert into ORA$PTT_STUDY (meterno, first_reconfig) values (:meterno, :first_reconfig)"),
-        study_pt.to_dict('records'))
-    st = pd.read_sql(text(query_s), sql_connection)      # <-- creates st
+t3 = (grp[['METERNO', 'AFFECTED_FLAG']]
+        .merge(skipped, on='METERNO', how='left')
+        .merge(t[['HAD_OUTAGE']].reset_index(), on='METERNO', how='left'))
+t3['N_BEFORE_SKIPPED'] = t3['N_BEFORE_SKIPPED'].fillna(0)
+t3['HAD_OUTAGE'] = t3['HAD_OUTAGE'].fillna(False).astype(bool)
 
-st.columns = st.columns.str.upper()
-print(len(st))
-st.head()
-
-
-
-before = ev_flag.pivot_table(index='METERNO', columns='EVENT_BUCKET',
-                             values='N_BEFORE', aggfunc='sum', fill_value=0)
-
-t = grp[['METERNO']].set_index('METERNO').join(before).fillna(0)   # <-- creates t
-outage_cols = [c for c in ['POWER_OUTAGE', 'MOMENTARY_OUTAGE'] if c in t]
-t['HAD_OUTAGE'] = t[outage_cols].sum(axis=1) > 0                  # outage EVENT (last gasp) before change
-
-t2 = per.merge(t[['HAD_OUTAGE']].reset_index(), on='METERNO', how='left')   # <-- creates t2
-t2['OUTAGE_NO_LASTGASP'] = (t2.get('N_BEFORE_OUTAGE', 0) > 0) & ~t2['HAD_OUTAGE'].fillna(False).astype(bool)
-
-ct = pd.crosstab(t2['AFFECTED_FLAG'], t2['OUTAGE_NO_LASTGASP'])
+# only meters that had a sustained outage before the change
+sub = t3[t3['N_BEFORE_SKIPPED'] > 0]
+ct = pd.crosstab(sub['AFFECTED_FLAG'], sub['HAD_OUTAGE'])
 print(ct)
+print(sub.groupby('AFFECTED_FLAG')['HAD_OUTAGE'].mean().round(2))   # share whose last gasp arrived
 print(f"p = {chi2_contingency(ct)[1]:.6f}")
