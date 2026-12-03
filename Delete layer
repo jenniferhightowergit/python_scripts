@@ -1,7 +1,21 @@
-mig = df[df['FIRST_RECONFIG'].notna()].copy()
-mig['MIG_WEEK'] = pd.to_datetime(mig['FIRST_RECONFIG']).dt.to_period('W').dt.start_time
-mig['LOST'] = mig['LABEL'].eq('lost_push')
+grp.to_parquet('grp_v1.parquet', index=False)          # keep the original 170 + 170
+grp_v1 = grp.copy()
 
-(mig.groupby('MIG_WEEK')
-    .agg(MIGRATED=('METERNO', 'size'), LOST=('LOST', 'sum'))
-    .assign(LOSS_RATE_PCT=lambda d: (100 * d['LOST'] / d['MIGRATED']).round(2)))
+k = 3                                                  # controls per case
+aff = grp_v1[grp_v1['AFFECTED_FLAG'].eq('affected')].copy()
+aff['MIG_WEEK'] = pd.to_datetime(aff['FIRST_RECONFIG']).dt.to_period('W').dt.start_time
+need = aff['MIG_WEEK'].value_counts() * k
+
+pool = mig[mig['LABEL'].eq('healthy') & ~mig['METERNO'].isin(grp_v1['METERNO'])]
+
+ctrl = pd.concat([                                     # <-- creates ctrl
+    pool[pool['MIG_WEEK'].eq(w)].sample(n=min(n, pool['MIG_WEEK'].eq(w).sum()), random_state=42)
+    for w, n in need.items()])
+
+grp = pd.concat([                                      # <-- new grp, same columns as before
+    aff[['METERNO', 'AFFECTED_FLAG', 'FIRST_RECONFIG']],
+    ctrl[['METERNO', 'FIRST_RECONFIG']].assign(AFFECTED_FLAG='unaffected')],
+    ignore_index=True)
+
+print(grp['AFFECTED_FLAG'].value_counts())
+print(pd.crosstab(pd.to_datetime(grp['FIRST_RECONFIG']).dt.to_period('W'), grp['AFFECTED_FLAG']))
