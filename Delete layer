@@ -1,8 +1,7 @@
-st['TYPE'] = np.select([st['INTERVALSTATUSID'].isin([2, 3, 4]),
-                        st['INTERVALSTATUSID'].eq(1)],
-                       ['OUTAGE', 'OVERFLOW'], default='OTHER_BAD')
+mig = df[df['FIRST_RECONFIG'].notna()].copy()
+mig['MIG_WEEK'] = pd.to_datetime(mig['FIRST_RECONFIG']).dt.to_period('W').dt.start_time
+mig['LOST'] = mig['LABEL'].eq('lost_push')
 
-per = st.pivot_table(index='METERNO', columns='TYPE',
-                     values=['N_BEFORE', 'N_AFTER'], aggfunc='sum', fill_value=0)
-per.columns = [f'{v}_{t}' for v, t in per.columns]
-per = grp[['METERNO', 'AFFECTED_FLAG']].merge(per.reset_index(), on='METERNO', how='left').fillna(0)   # <-- creates per
+(mig.groupby('MIG_WEEK')
+    .agg(MIGRATED=('METERNO', 'size'), LOST=('LOST', 'sum'))
+    .assign(LOSS_RATE_PCT=lambda d: (100 * d['LOST'] / d['MIGRATED']).round(2)))
