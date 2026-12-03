@@ -1,18 +1,4 @@
-t['HAD_RESTORE'] = t.get('POWER_RESTORE', 0) > 0
-t['RESTORE_NO_OUTAGE'] = t['HAD_RESTORE'] & ~t['HAD_OUTAGE']
-
-t4 = grp[['METERNO', 'AFFECTED_FLAG']].merge(
-        t[['HAD_RESTORE', 'HAD_OUTAGE', 'RESTORE_NO_OUTAGE']].reset_index(),
-        on='METERNO', how='left').fillna(False)                         # <-- creates t4
-
-# test 1: all meters
-ct = pd.crosstab(t4['AFFECTED_FLAG'], t4['RESTORE_NO_OUTAGE'])
-print(ct)
-print(f"p = {chi2_contingency(ct)[1]:.6f}")
-
-# test 2: only meters that had a restore. Did the outage event also arrive?
-sub = t4[t4['HAD_RESTORE']]
-ct2 = pd.crosstab(sub['AFFECTED_FLAG'], sub['HAD_OUTAGE'])
-print(ct2)
-print(sub.groupby('AFFECTED_FLAG')['HAD_OUTAGE'].mean().round(2))     # share with a matching outage event
-print(f"p = {chi2_contingency(ct2)[1]:.6f}")
+t4b = grp[['METERNO', 'AFFECTED_FLAG']].merge(t.reset_index(), on='METERNO', how='left').fillna(0)
+outage_cols = [c for c in ['POWER_OUTAGE', 'MOMENTARY_OUTAGE'] if c in t4b]
+t4b['OUTAGES_PER_RESTORE'] = t4b[outage_cols].sum(axis=1) / t4b['POWER_RESTORE'].where(t4b['POWER_RESTORE'] > 0)
+t4b.groupby('AFFECTED_FLAG')['OUTAGES_PER_RESTORE'].median()
