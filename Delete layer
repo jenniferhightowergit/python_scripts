@@ -1,127 +1,13 @@
-mc = df_all_mc.copy()
-mc.columns = mc.columns.str.upper()
-mc['INSTALLATION_DATE']  = pd.to_datetime(mc['INSTALLATION_DATE'], errors='coerce')
-mc['METER_REMOVAL_DATE'] = pd.to_datetime(mc['METER_REMOVAL_DATE'], errors='coerce') \
-                             .fillna(pd.Timestamp('2262-01-01'))     # 3001-01-01 = still active
-
-loc = df_location.copy()
-loc.columns = loc.columns.str.upper()
-loc = loc.drop_duplicates('ESI_LOC')[['ESI_LOC', 'LATITUDE', 'LONGITUDE', 'ZIP', 'WEATHER_ZONE']]
-
-meter_loc = grp[['METERNO', 'AFFECTED_FLAG', 'FIRST_RECONFIG']].merge(
-    mc[['METERNO', 'ESI_LOC', 'INSTALLATION_DATE', 'METER_REMOVAL_DATE']], on='METERNO')
-meter_loc = meter_loc[(meter_loc['INSTALLATION_DATE'] <= meter_loc['FIRST_RECONFIG']) &
-                      (meter_loc['METER_REMOVAL_DATE'] >  meter_loc['FIRST_RECONFIG'])]
-meter_loc = meter_loc.merge(loc, on='ESI_LOC', how='left')            # <-- creates meter_loc
-
-print(len(meter_loc), meter_loc['METERNO'].nunique(), meter_loc['LATITUDE'].isna().sum())
-
-
-
-
-hds_engine = create_engine(keyring.get_password('<your HDSPRD keyring name>', 'connection_string'))
-
-poi = pd.read_sql("select poi_id, latitude, longitude from weather.weather_poi_details", hds_engine)
-poi.columns = poi.columns.str.upper()
-
-m_ll = meter_loc.dropna(subset=['LATITUDE'])
-lat1, lon1 = np.radians(m_ll[['LATITUDE']].values), np.radians(m_ll[['LONGITUDE']].values)
-lat2, lon2 = np.radians(poi['LATITUDE'].values), np.radians(poi['LONGITUDE'].values)
-d = 3959 * 2 * np.arcsin(np.sqrt(np.sin((lat2 - lat1) / 2) ** 2 +
-                                 np.cos(lat1) * np.cos(lat2) * np.sin((lon2 - lon1) / 2) ** 2))
-
-meter_poi = m_ll.assign(POI_ID=poi['POI_ID'].values[d.argmin(axis=1)],
-                        POI_MILES=d.min(axis=1))                       # <-- creates meter_poi
-print(meter_poi['POI_MILES'].describe())
-
-
-
-
-poi_ids = ",".join(str(int(p)) for p in meter_poi['POI_ID'].unique())
-
-query_wx = f"""
-select poi_id, trunc(datehrlwt) day,
-       max(surfacetemperaturefahrenheit) t_max,
-       min(surfacetemperaturefahrenheit) t_min,
-       sum(case when surfacetemperaturefahrenheit >= 100 then 1 else 0 end) hrs_100,
-       sum(case when surfacetemperaturefahrenheit - surdpointtempfahrenheit <= 3 then 1 else 0 end) hrs_condense
-from weather.weather_hist_data_hourly
-where poi_id in ({poi_ids})
-  and datehrlwt >= date '2026-04-01'
-  and datehrlwt <  date '2026-12-01'
-group by poi_id, trunc(datehrlwt)
-"""
-wx = pd.read_sql(query_wx, hds_engine)                                 # <-- creates wx
-wx.columns = wx.columns.str.upper()
-wx['DAY'] = pd.to_datetime(wx['DAY'])
-wx.to_parquet('weather_daily.parquet', index=False)
-
-wx_m = meter_poi[['METERNO', 'AFFECTED_FLAG', 'POI_ID', 'FIRST_RECONFIG']].merge(wx, on='POI_ID')
-wx_m = wx_m[(wx_m['DAY'] <  wx_m['FIRST_RECONFIG']) &
-            (wx_m['DAY'] >= wx_m['FIRST_RECONFIG'] - pd.Timedelta(days=90))]   # <-- creates wx_m
-
-
-
-
-
-
-query_temp = """
+query_tchk = """
 select /*+ leading(p mtr e cc) use_nl(mtr e cc) */
-       p.meterno, cc.eventtypeid, cc.eventdate
+       et.eventtypeid, et.name, count(*) n, count(distinct p.meterno) meters
 from ORA$PTT_STUDY p
 join centralservices.meters mtr on mtr.meterno = p.meterno
 join centralservices.endpoints e on e.meterid = mtr.meterid
 join centralservices.vw_eventlog cc on cc.endpointid = e.endpointid
-where cc.eventdate >= date '2026-04-01'
-  and cc.eventtypeid in (1058,1309,2124,3213,5143,5144,5313,5314,5367,6495)
+join centralservices.eventtypes et on et.eventtypeid = cc.eventtypeid
+where cc.eventdate >= date '2025-01-01'
+  and upper(et.name) like '%TEMP%'
+group by et.eventtypeid, et.name
+order by n desc
 """
-
-with edw_alchemy_engine.connect() as sql_connection:
-    try:
-        sql_connection.execute(text("drop table ORA$PTT_STUDY"))
-    except Exception:
-        pass
-    sql_connection.execute(text("""
-        create private temporary table ORA$PTT_STUDY (
-            meterno varchar2(20), first_reconfig date
-        ) on commit preserve definition"""))
-    sql_connection.execute(
-        text("insert into ORA$PTT_STUDY (meterno, first_reconfig) values (:meterno, :first_reconfig)"),
-        study_pt.to_dict('records'))
-    temp_ev = pd.read_sql(text(query_temp), sql_connection)            # <-- creates temp_ev
-
-temp_ev.columns = temp_ev.columns.str.upper()
-temp_ev['DAY'] = pd.to_datetime(temp_ev['EVENTDATE']).dt.normalize()
-print(temp_ev['EVENTTYPEID'].value_counts())    # which temp events ES4e actually sends
-
-
-
-
-
-
-ev_days = temp_ev[['METERNO', 'DAY']].drop_duplicates().assign(TEMP_EVENT=1)
-d5 = wx_m.merge(ev_days, on=['METERNO', 'DAY'], how='left').fillna({'TEMP_EVENT': 0})
-d5['HOT_DAY'] = d5['T_MAX'] >= 100
-
-heat = d5.groupby(['METERNO', 'AFFECTED_FLAG']).agg(                   # <-- creates heat
-    HOT_DAYS=('HOT_DAY', 'sum'),
-    HRS_100=('HRS_100', 'sum'),
-    CONDENSE_HRS=('HRS_CONDENSE', 'sum'),
-    TEMP_EVENT_DAYS=('TEMP_EVENT', 'sum'),
-    HOT_DAYS_WITH_EVENT=('TEMP_EVENT', lambda s: s[d5.loc[s.index, 'HOT_DAY']].sum())
-).reset_index()
-
-cols = ['HOT_DAYS', 'HRS_100', 'CONDENSE_HRS', 'TEMP_EVENT_DAYS', 'HOT_DAYS_WITH_EVENT']
-print(heat.groupby('AFFECTED_FLAG')[cols].median())
-for c in cols:
-    a = heat.loc[heat['AFFECTED_FLAG'].eq('affected'), c]
-    u = heat.loc[heat['AFFECTED_FLAG'].eq('unaffected'), c]
-    print(f"{c}: p = {mannwhitneyu(a, u).pvalue:.4f}")
-
-
-
-
-
-
-
-
