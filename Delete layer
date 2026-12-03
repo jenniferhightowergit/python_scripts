@@ -1,69 +1,7 @@
-query_v = """
-select p.meterno,
-       sum(case when i.datadefinitionid = 1 then 1 else 0 end) n_kwh,
-       sum(case when i.datadefinitionid in (7077, 7078, 7079) then 1 else 0 end) n_volt
-from ORA$PTT_STUDY p
-join centralservices.amsmeters_vw m on m.meterno = p.meterno
-join centralservices.vw_intervaldata i on i.endpointid = m.endpointid
-where i.intervalstartdate >= date '2026-06-01'
-  and i.intervalstartdate <  date '2026-06-08'
-  and i.datadefinitionid in (1, 7077, 7078, 7079)
-group by p.meterno
-"""
-
-
-
-vchk.columns = vchk.columns.str.upper()
-vchk = grp[['METERNO', 'AFFECTED_FLAG']].merge(vchk, on='METERNO', how='left').fillna(0)
+vchk = grp[['METERNO', 'AFFECTED_FLAG']].merge(channels2, on='METERNO', how='left').fillna(0)
 
 vchk['VOLT_STATUS'] = np.select(
     [vchk['N_KWH'].eq(0), vchk['N_VOLT'].eq(0)],
     ['no_data_that_week', 'no_voltage_channel'], default='has_voltage')
 
 pd.crosstab(vchk['VOLT_STATUS'], vchk['AFFECTED_FLAG'])
-
-
-
-query_s = """
-select /*+ leading(p m i) use_nl(m i) */
-       p.meterno, i.intervalstatusid,
-       sum(case when i.intervalstartdate <  p.first_reconfig then 1 else 0 end) n_before,
-       sum(case when i.intervalstartdate >= p.first_reconfig then 1 else 0 end) n_after
-from ORA$PTT_STUDY p
-join centralservices.amsmeters_vw m on m.meterno = p.meterno
-join centralservices.vw_intervaldata i on i.endpointid = m.endpointid
-where i.intervalstartdate >= date '2026-04-01'
-  and i.intervalstartdate >= p.first_reconfig - 90
-  and i.datadefinitionid = 1
-  and i.intervalstatusid <> 0
-group by p.meterno, i.intervalstatusid
-"""
-
-
-st.columns = st.columns.str.upper()
-st['TYPE'] = np.select([st['INTERVALSTATUSID'].isin([2, 3, 4]),
-                        st['INTERVALSTATUSID'].eq(1)],
-                       ['OUTAGE', 'OVERFLOW'], default='OTHER_BAD')
-
-per = (st.pivot_table(index='METERNO', columns='TYPE',
-                      values=['N_BEFORE', 'N_AFTER'], aggfunc='sum', fill_value=0))
-per.columns = [f'{v}_{t}' for v, t in per.columns]
-per = grp[['METERNO', 'AFFECTED_FLAG']].merge(per.reset_index(), on='METERNO', how='left').fillna(0)
-
-# share of meters with at least one, before the change
-(per.assign(HAS_OUTAGE_INT=per.get('N_BEFORE_OUTAGE', 0) > 0,
-            HAS_OVERFLOW=per.get('N_BEFORE_OVERFLOW', 0) > 0)
-    .groupby('AFFECTED_FLAG')[['HAS_OUTAGE_INT', 'HAS_OVERFLOW']].mean())
-
-
-
-
-
-t2 = per.merge(t[['HAD_OUTAGE']].reset_index(), on='METERNO', how='left')   # t = silent-outage table from earlier
-t2['OUTAGE_NO_LASTGASP'] = (t2['N_BEFORE_OUTAGE'] > 0) & ~t2['HAD_OUTAGE'].fillna(False)
-ct = pd.crosstab(t2['AFFECTED_FLAG'], t2['OUTAGE_NO_LASTGASP'])
-print(ct, f"\np = {chi2_contingency(ct)[1]:.6f}")
-
-
-
-
