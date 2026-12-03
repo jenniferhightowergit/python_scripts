@@ -1,10 +1,18 @@
-m2 = assets[['METERNO', 'AFFECTED_FLAG', 'COHORT']].merge(
-        feat[['METERNO', 'AVG_DAILY_STD']], on='METERNO')          # <-- creates m2 (250 meters)
-m2['Y'] = m2['AFFECTED_FLAG'].eq('affected').astype(int)
-vc = m2['COHORT'].value_counts()
-m2['COHORT_G'] = m2['COHORT'].where(m2['COHORT'].map(vc) >= 10, 'OTHER')
+t['HAD_RESTORE'] = t.get('POWER_RESTORE', 0) > 0
+t['RESTORE_NO_OUTAGE'] = t['HAD_RESTORE'] & ~t['HAD_OUTAGE']
 
-model_v = smf.logit('Y ~ C(COHORT_G) + AVG_DAILY_STD', data=m2).fit(method='bfgs', maxiter=500)
-print(model_v.summary())
+t4 = grp[['METERNO', 'AFFECTED_FLAG']].merge(
+        t[['HAD_RESTORE', 'HAD_OUTAGE', 'RESTORE_NO_OUTAGE']].reset_index(),
+        on='METERNO', how='left').fillna(False)                         # <-- creates t4
 
+# test 1: all meters
+ct = pd.crosstab(t4['AFFECTED_FLAG'], t4['RESTORE_NO_OUTAGE'])
+print(ct)
+print(f"p = {chi2_contingency(ct)[1]:.6f}")
 
+# test 2: only meters that had a restore. Did the outage event also arrive?
+sub = t4[t4['HAD_RESTORE']]
+ct2 = pd.crosstab(sub['AFFECTED_FLAG'], sub['HAD_OUTAGE'])
+print(ct2)
+print(sub.groupby('AFFECTED_FLAG')['HAD_OUTAGE'].mean().round(2))     # share with a matching outage event
+print(f"p = {chi2_contingency(ct2)[1]:.6f}")
