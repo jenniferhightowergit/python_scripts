@@ -1,7 +1,36 @@
-vchk = grp[['METERNO', 'AFFECTED_FLAG']].merge(channels2, on='METERNO', how='left').fillna(0)
+study_pt = grp[['METERNO', 'FIRST_RECONFIG']].rename(
+    columns={'METERNO': 'meterno', 'FIRST_RECONFIG': 'first_reconfig'})
 
-vchk['VOLT_STATUS'] = np.select(
-    [vchk['N_KWH'].eq(0), vchk['N_VOLT'].eq(0)],
-    ['no_data_that_week', 'no_voltage_channel'], default='has_voltage')
+with edw_alchemy_engine.connect() as sql_connection:
+    try:
+        sql_connection.execute(text("drop table ORA$PTT_STUDY"))
+    except Exception:
+        pass
+    sql_connection.execute(text("""
+        create private temporary table ORA$PTT_STUDY (
+            meterno varchar2(20), first_reconfig date
+        ) on commit preserve definition"""))
+    sql_connection.execute(
+        text("insert into ORA$PTT_STUDY (meterno, first_reconfig) values (:meterno, :first_reconfig)"),
+        study_pt.to_dict('records'))
+    st = pd.read_sql(text(query_s), sql_connection)      # <-- creates st
 
-pd.crosstab(vchk['VOLT_STATUS'], vchk['AFFECTED_FLAG'])
+st.columns = st.columns.str.upper()
+print(len(st))
+st.head()
+
+
+
+before = ev_flag.pivot_table(index='METERNO', columns='EVENT_BUCKET',
+                             values='N_BEFORE', aggfunc='sum', fill_value=0)
+
+t = grp[['METERNO']].set_index('METERNO').join(before).fillna(0)   # <-- creates t
+outage_cols = [c for c in ['POWER_OUTAGE', 'MOMENTARY_OUTAGE'] if c in t]
+t['HAD_OUTAGE'] = t[outage_cols].sum(axis=1) > 0                  # outage EVENT (last gasp) before change
+
+t2 = per.merge(t[['HAD_OUTAGE']].reset_index(), on='METERNO', how='left')   # <-- creates t2
+t2['OUTAGE_NO_LASTGASP'] = (t2.get('N_BEFORE_OUTAGE', 0) > 0) & ~t2['HAD_OUTAGE'].fillna(False).astype(bool)
+
+ct = pd.crosstab(t2['AFFECTED_FLAG'], t2['OUTAGE_NO_LASTGASP'])
+print(ct)
+print(f"p = {chi2_contingency(ct)[1]:.6f}")
