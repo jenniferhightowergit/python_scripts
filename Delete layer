@@ -1,16 +1,70 @@
-skipped = (st[st['INTERVALSTATUSID'].eq(4)]
-             .groupby('METERNO')['N_BEFORE'].sum()
-             .rename('N_BEFORE_SKIPPED').reset_index())
+volt_meters = vchk.loc[vchk['VOLT_STATUS'].eq('has_voltage'), 'METERNO']
+study_pt_v = study_pt[study_pt['meterno'].isin(volt_meters)]            # <-- 250 meters
+print(len(study_pt_v))
 
-t3 = (grp[['METERNO', 'AFFECTED_FLAG']]
-        .merge(skipped, on='METERNO', how='left')
-        .merge(t[['HAD_OUTAGE']].reset_index(), on='METERNO', how='left'))
-t3['N_BEFORE_SKIPPED'] = t3['N_BEFORE_SKIPPED'].fillna(0)
-t3['HAD_OUTAGE'] = t3['HAD_OUTAGE'].fillna(False).astype(bool)
+query_volts = """
+select /*+ leading(p m i) use_nl(m i) */
+       p.meterno, i.datadefinitionid,
+       trunc(i.intervalstartdate) day,
+       count(*) n_int,
+       avg(i.intervalvalue) v_avg,
+       min(i.intervalvalue) v_min,
+       max(i.intervalvalue) v_max,
+       stddev(i.intervalvalue) v_std
+from ORA$PTT_STUDY p
+join centralservices.amsmeters_vw m on m.meterno = p.meterno
+join centralservices.vw_intervaldata i on i.endpointid = m.endpointid
+where i.intervalstartdate >= date '2026-04-01'
+  and i.intervalstartdate >= p.first_reconfig - 90
+  and i.intervalstartdate <  p.first_reconfig
+  and i.datadefinitionid in (7077, 7078, 7079)
+  and i.intervalvalue > 0
+group by p.meterno, i.datadefinitionid, trunc(i.intervalstartdate)
+"""
 
-# only meters that had a sustained outage before the change
-sub = t3[t3['N_BEFORE_SKIPPED'] > 0]
-ct = pd.crosstab(sub['AFFECTED_FLAG'], sub['HAD_OUTAGE'])
-print(ct)
-print(sub.groupby('AFFECTED_FLAG')['HAD_OUTAGE'].mean().round(2))   # share whose last gasp arrived
-print(f"p = {chi2_contingency(ct)[1]:.6f}")
+with edw_alchemy_engine.connect() as sql_connection:
+    try:
+        sql_connection.execute(text("drop table ORA$PTT_STUDY"))
+    except Exception:
+        pass
+    sql_connection.execute(text("""
+        create private temporary table ORA$PTT_STUDY (
+            meterno varchar2(20), first_reconfig date
+        ) on commit preserve definition"""))
+    sql_connection.execute(
+        text("insert into ORA$PTT_STUDY (meterno, first_reconfig) values (:meterno, :first_reconfig)"),
+        study_pt_v.to_dict('records'))
+    volts = pd.read_sql(text(query_volts), sql_connection)              # <-- creates volts
+
+volts.columns = volts.columns.str.upper()
+volts.to_parquet('volts_daily.parquet', index=False)
+print(len(volts))
+
+
+from scipy.stats import mannwhitneyu
+
+v = volts.merge(grp[['METERNO', 'AFFECTED_FLAG']], on='METERNO')
+
+standards = np.array([120, 208, 240, 277, 480])
+typical = v.groupby('METERNO')['V_AVG'].median()
+nominal = typical.apply(lambda x: standards[np.abs(standards - x).argmin()])
+v['NOMINAL'] = v['METERNO'].map(nominal)
+
+v['PCT_OF_NOM'] = v['V_AVG'] / v['NOMINAL']
+v['HIGH_DAY'] = v['V_MAX'] > 1.05 * v['NOMINAL']      # swell above ANSI +5%
+v['LOW_DAY']  = v['V_MIN'] < 0.95 * v['NOMINAL']      # sag below -5%
+
+feat = v.groupby(['METERNO', 'AFFECTED_FLAG']).agg(   # <-- creates feat
+    NOMINAL=('NOMINAL', 'first'),
+    AVG_PCT_NOM=('PCT_OF_NOM', 'mean'),
+    PCT_HIGH_DAYS=('HIGH_DAY', 'mean'),
+    PCT_LOW_DAYS=('LOW_DAY', 'mean'),
+    AVG_DAILY_STD=('V_STD', 'mean')).reset_index()
+
+print(pd.crosstab(feat['NOMINAL'], feat['AFFECTED_FLAG']))   # service voltage mix
+print(feat.groupby('AFFECTED_FLAG')[['AVG_PCT_NOM', 'PCT_HIGH_DAYS', 'PCT_LOW_DAYS', 'AVG_DAILY_STD']].median())
+
+for col in ['AVG_PCT_NOM', 'PCT_HIGH_DAYS', 'PCT_LOW_DAYS', 'AVG_DAILY_STD']:
+    a = feat.loc[feat['AFFECTED_FLAG'].eq('affected'), col]
+    u = feat.loc[feat['AFFECTED_FLAG'].eq('unaffected'), col]
+    print(f"{col}: p = {mannwhitneyu(a, u).pvalue:.4f}")
