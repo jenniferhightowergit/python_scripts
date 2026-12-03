@@ -1,13 +1,31 @@
-from scipy.stats import chi2_contingency
+query = """
+select dd.datadefinitionid, dd.name,
+       count(distinct m.meterno) meters, count(*) n_rows
+from ORA$PTT_STUDY p
+join centralservices.amsmeters_vw m on m.meterno = p.meterno
+join centralservices.vw_intervaldata i on i.endpointid = m.endpointid
+join centralservices.vw_datadefinitions dd on dd.datadefinitionid = i.datadefinitionid
+where i.intervalstartdate >= date '2026-06-01'
+  and i.intervalstartdate <  date '2026-06-08'
+group by dd.datadefinitionid, dd.name
+order by meters desc
+"""
 
-# 1. Confirm the power outage difference
-ct = [[11, 170 - 11], [38, 170 - 38]]
-print(f"power outage before p = {chi2_contingency(ct)[1]:.6f}")
+with edw_alchemy_engine.connect() as sql_connection:
+    try:
+        sql_connection.execute(text("drop table ORA$PTT_STUDY"))
+    except Exception:
+        pass
+    sql_connection.execute(text("""
+        create private temporary table ORA$PTT_STUDY (
+            meterno varchar2(20), first_reconfig date
+        ) on commit preserve definition"""))
+    sql_connection.execute(
+        text("insert into ORA$PTT_STUDY (meterno, first_reconfig) values (:meterno, :first_reconfig)"),
+        study_pt.head(40).to_dict('records'))
+    channels = pd.read_sql(text(query), sql_connection)
 
-# 2. Were affected and unaffected meters in different legacy groups before the change?
-#    (needs the pre-change group; current group is a starting point)
-pd.crosstab(assets['AFFECTED_FLAG'], assets['STATUS'])
+channels.columns = channels.columns.str.upper()
+channels
 
-# 3. Days each meter was observable after the change (to normalize the after counts)
-assets['LAST_SEEN'] = pd.to_datetime(assets['LASTPACKETRECEIVED'], errors='coerce') \
-    if 'LASTPACKETRECEIVED' in assets else pd.NaT
+
