@@ -1,23 +1,13 @@
-# 1. Attach the affected flag
-ev_flag = events.merge(assets[['METERNO', 'AFFECTED_FLAG']], on='METERNO', how='left')
+from scipy.stats import chi2_contingency
 
-# 2. Summary: affected vs unaffected, by event bucket
-n_meters = assets.groupby('AFFECTED_FLAG')['METERNO'].nunique()   # 170 each
+# 1. Confirm the power outage difference
+ct = [[11, 170 - 11], [38, 170 - 38]]
+print(f"power outage before p = {chi2_contingency(ct)[1]:.6f}")
 
-summary = (ev_flag.groupby(['AFFECTED_FLAG', 'EVENT_BUCKET'])
-                  .agg(SUM_BEFORE=('N_BEFORE', 'sum'),
-                       SUM_AFTER=('N_AFTER', 'sum'),
-                       METERS_BEFORE=('N_BEFORE', lambda s: (s > 0).sum()),
-                       METERS_AFTER=('N_AFTER', lambda s: (s > 0).sum()))
-                  .reset_index())
+# 2. Were affected and unaffected meters in different legacy groups before the change?
+#    (needs the pre-change group; current group is a starting point)
+pd.crosstab(assets['AFFECTED_FLAG'], assets['STATUS'])
 
-summary['AVG_BEFORE_PER_METER'] = (summary['SUM_BEFORE'] / summary['AFFECTED_FLAG'].map(n_meters)).round(2)
-summary['AVG_AFTER_PER_METER']  = (summary['SUM_AFTER']  / summary['AFFECTED_FLAG'].map(n_meters)).round(2)
-summary
-
-
-
-
-side = summary.pivot(index='EVENT_BUCKET', columns='AFFECTED_FLAG',
-                     values=['METERS_BEFORE', 'METERS_AFTER', 'AVG_BEFORE_PER_METER', 'AVG_AFTER_PER_METER'])
-side
+# 3. Days each meter was observable after the change (to normalize the after counts)
+assets['LAST_SEEN'] = pd.to_datetime(assets['LASTPACKETRECEIVED'], errors='coerce') \
+    if 'LASTPACKETRECEIVED' in assets else pd.NaT
