@@ -4,37 +4,69 @@ study_pt = grp[['METERNO', 'FIRST_RECONFIG']].rename(
     columns={'METERNO': 'meterno', 'FIRST_RECONFIG': 'first_reconfig'})
 
 query = """
-with ev as (
-    /* paste your CTE body here exactly as-is:
-       SELECT DISTINCT EVENTTYPEID, NAME AS EVENT_TYPE, CASE ... END AS EVENT_BUCKET
-       FROM CENTRALSERVICES.EVENTTYPES WHERE EVENTTYPEID IN (...) */
-)
-select p.meterno,
-       ev.event_bucket,
-       sum(case when cc.eventdate <  p.first_reconfig then 1 else 0 end) n_before,
-       sum(case when cc.eventdate >= p.first_reconfig then 1 else 0 end) n_after,
-       max(case when cc.eventdate <  p.first_reconfig then cc.eventdate end) last_before
+select /*+ leading(p mtr e cc) use_nl(mtr e cc) */
+       p.meterno, cc.eventtypeid, cc.eventdate, cc.programname
 from ORA$PTT_STUDY p
 join centralservices.meters mtr on mtr.meterno = p.meterno
 join centralservices.endpoints e on e.meterid = mtr.meterid
 join centralservices.vw_eventlog cc on cc.endpointid = e.endpointid
-join ev on ev.eventtypeid = cc.eventtypeid
-where lower(trim(cc.programname)) = 'event'
-  and cc.eventdate >= p.first_reconfig - 90
-  and cc.eventdate >= date '2026-04-01'
-group by p.meterno, ev.event_bucket
+where cc.eventdate >= date '2026-04-01'
+  and cc.eventtypeid in (
+    3,4,6,8,13,25,28,1010,1014,1042,1048,1049,1050,1051,1312,1316,1366,
+    2038,2039,2042,2044,2118,2129,2130,2142,2146,3200,3210,3543,4478,4529,
+    5093,5167,5168,5234,5333,5343,5344,5345,5373,5378,5379,5439,6369,6375,
+    6612,6634,6641,6648,6649,6651,6855,6861,6863,6870,6919,6920)
 """
 
 with edw_alchemy_engine.connect() as sql_connection:
     sql_connection.execute(text("""
         create private temporary table ORA$PTT_STUDY (
-            meterno varchar2(20),
-            first_reconfig date
-        ) on commit preserve definition
-    """))
+            meterno varchar2(20), first_reconfig date
+        ) on commit preserve definition"""))
     sql_connection.execute(
         text("insert into ORA$PTT_STUDY (meterno, first_reconfig) values (:meterno, :first_reconfig)"),
         study_pt.to_dict('records'))
-    events = pd.read_sql(text(query), sql_connection)
+    raw_events = pd.read_sql(text(query), sql_connection)
 
-events.columns = events.columns.str.upper()
+raw_events.columns = raw_events.columns.str.upper()
+print(len(raw_events))
+
+
+buckets = {
+    'SUPERCAPACITOR': [6861],
+    'POWER_OUTAGE': [3, 1010, 2129, 5093, 5167, 6375],
+    'MOMENTARY_OUTAGE': [2130],
+    'POWER_RESTORE': [4, 5168, 6641],
+    'LOW_BATTERY': [1312, 2044, 2146, 5373, 5439, 6369],
+    'BATTERY_RECOVERY': [1316, 5333, 3543],
+    'TIME_SYNC': [13, 1366],
+    'TIME_ADJUSTMENT': [28, 1014, 1049, 2118, 5234],
+    'CLOCK_ERROR': [1048, 1050, 1051, 2042, 3210, 4478, 5344, 5378, 5379],
+    'TIME_SYNC_ALERT': [3200],
+    'CLOCK_ERROR_CLEARED': [5343, 5345, 6612],
+    'SELF_CHECK_FAILURE': [2038, 6651],
+    'SELF_CHECK_RECOVERY': [6634, 6649],
+    'SELF_TEST_INITIATED': [6648],
+    'MEMORY_FAILURE': [2039],
+    'RTOS_EVENT': [4529],
+    'SYSTEM_RESET': [6, 8, 25, 2142, 6863, 6919],
+    'CONFIG_DATA_RESET': [1042, 6855, 6870, 6920],
+}
+id_to_bucket = {i: b for b, ids in buckets.items() for i in ids}
+
+ev = raw_events[raw_events['PROGRAMNAME'].str.strip().str.lower().eq('event')].copy()
+ev['EVENT_BUCKET'] = ev['EVENTTYPEID'].map(id_to_bucket)
+ev = ev.merge(grp[['METERNO', 'AFFECTED_FLAG', 'FIRST_RECONFIG']], on='METERNO')
+
+# keep the 90 days before each meter's change, through today
+ev = ev[ev['EVENTDATE'] >= ev['FIRST_RECONFIG'] - pd.Timedelta(days=90)]
+ev['PERIOD'] = np.where(ev['EVENTDATE'] < ev['FIRST_RECONFIG'], 'BEFORE', 'AFTER')
+
+events = (ev.groupby(['METERNO', 'EVENT_BUCKET', 'PERIOD']).size()
+            .unstack('PERIOD', fill_value=0)
+            .rename(columns={'BEFORE': 'N_BEFORE', 'AFTER': 'N_AFTER'})
+            .reset_index())
+events['LAST_BEFORE'] = events.merge(
+    ev[ev['PERIOD'].eq('BEFORE')].groupby(['METERNO', 'EVENT_BUCKET'])['EVENTDATE'].max().reset_index(),
+    on=['METERNO', 'EVENT_BUCKET'], how='left')['EVENTDATE']
+
