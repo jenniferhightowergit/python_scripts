@@ -1,5 +1,6 @@
 study_pt = grp[['METERNO', 'FIRST_RECONFIG']].rename(
     columns={'METERNO': 'meterno', 'FIRST_RECONFIG': 'first_reconfig'})     # <-- creates study_pt
+print("study_pt rows:", len(study_pt))                                       # expect 680
 
 query_out = """
 select /*+ leading(p mtr e cc) use_nl(mtr e cc) */
@@ -28,82 +29,6 @@ with edw_alchemy_engine.connect() as sql_connection:
 
 out_ev.columns = out_ev.columns.str.upper()
 out_ev.to_parquet('out_ev_v2.parquet', index=False)
-print(len(out_ev), out_ev['METERNO'].nunique())
 
-
-
-
-
-
-buckets = {3: 'POWER_OUTAGE', 1010: 'POWER_OUTAGE', 2129: 'POWER_OUTAGE', 5093: 'POWER_OUTAGE',
-           5167: 'POWER_OUTAGE', 6375: 'POWER_OUTAGE', 2130: 'MOMENTARY_OUTAGE',
-           4: 'POWER_RESTORE', 5168: 'POWER_RESTORE', 6641: 'POWER_RESTORE'}
-
-ev = out_ev[out_ev['PROGRAMNAME'].str.strip().str.lower().eq('event')].copy()
-ev['EVENT_BUCKET'] = ev['EVENTTYPEID'].map(buckets)
-ev['EVENTDATE'] = pd.to_datetime(ev['EVENTDATE'])
-ev = ev.merge(grp[['METERNO', 'FIRST_RECONFIG']], on='METERNO')
-ev = ev[(ev['EVENTDATE'] <  ev['FIRST_RECONFIG']) &
-        (ev['EVENTDATE'] >= ev['FIRST_RECONFIG'] - pd.Timedelta(days=90))]      # before window only
-
-t = (ev.pivot_table(index='METERNO', columns='EVENT_BUCKET', values='EVENTTYPEID',
-                    aggfunc='count', fill_value=0)
-       .reindex(grp['METERNO'], fill_value=0))                             # <-- creates t (680 rows)
-for c in ['POWER_OUTAGE', 'MOMENTARY_OUTAGE', 'POWER_RESTORE']:
-    if c not in t:
-        t[c] = 0
-t.index.name = 'METERNO'
-print(t.describe())
-
-
-
-
-
-
-t['HAD_OUTAGE']  = (t['POWER_OUTAGE'] + t['MOMENTARY_OUTAGE']) > 0
-t['HAD_RESTORE'] = t['POWER_RESTORE'] > 0
-t['RESTORE_NO_OUTAGE'] = t['HAD_RESTORE'] & ~t['HAD_OUTAGE']
-
-t4 = grp[['METERNO', 'AFFECTED_FLAG']].merge(
-        t[['HAD_RESTORE', 'HAD_OUTAGE', 'RESTORE_NO_OUTAGE']].reset_index(), on='METERNO')   # <-- creates t4
-
-# test 1: all meters
-ct = pd.crosstab(t4['AFFECTED_FLAG'], t4['RESTORE_NO_OUTAGE'])
-print(ct); print(f"p = {chi2_contingency(ct)[1]:.2e}\n")
-
-# test 2: meters that lost and regained power. Did the outage event arrive?
-sub = t4[t4['HAD_RESTORE']]
-ct2 = pd.crosstab(sub['AFFECTED_FLAG'], sub['HAD_OUTAGE'])
-print(ct2)
-print(sub.groupby('AFFECTED_FLAG')['HAD_OUTAGE'].mean().round(2))
-print(f"p = {chi2_contingency(ct2)[1]:.2e}")
-
-
-
-
-
-
-
-
-from scipy.stats import chi2
-
-m3 = assets[['METERNO', 'AFFECTED_FLAG', 'COHORT']].merge(
-        t4[['METERNO', 'RESTORE_NO_OUTAGE']], on='METERNO')                # <-- creates m3
-m3['Y'] = m3['AFFECTED_FLAG'].eq('affected').astype(int)
-m3['RESTORE_NO_OUTAGE'] = m3['RESTORE_NO_OUTAGE'].astype(int)
-vc = m3['COHORT'].value_counts()
-m3['COHORT_G'] = m3['COHORT'].where(m3['COHORT'].map(vc) >= 10, 'OTHER')
-
-model_c = smf.logit('Y ~ C(COHORT_G)', data=m3).fit(method='bfgs', maxiter=500, disp=0)
-model_r = smf.logit('Y ~ C(COHORT_G) + RESTORE_NO_OUTAGE', data=m3).fit(method='bfgs', maxiter=500, disp=0)
-
-print(model_r.summary2().tables[1][['Coef.', 'P>|z|']].round(3))
-print(f"\ncohort only pseudo R2 = {model_c.prsquared:.3f}")
-print(f"cohort + restore pseudo R2 = {model_r.prsquared:.3f}")
-lr = 2 * (model_r.llf - model_c.llf)
-print(f"likelihood ratio p = {chi2.sf(lr, df=1):.2e}")
-
-
-
-
-
+print("rows:", len(out_ev))
+print(out_ev.merge(grp, on='METERNO').groupby('AFFECTED_FLAG')['METERNO'].nunique())
