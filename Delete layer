@@ -1,34 +1,6 @@
-study_pt = grp[['METERNO', 'FIRST_RECONFIG']].rename(
-    columns={'METERNO': 'meterno', 'FIRST_RECONFIG': 'first_reconfig'})     # <-- creates study_pt
-print("study_pt rows:", len(study_pt))                                       # expect 680
+m4 = m3.merge(heat[['METERNO', 'HOT_DAYS', 'HRS_100', 'CONDENSE_HRS']], on='METERNO')   # <-- creates m4
 
-query_out = """
-select /*+ leading(p mtr e cc) use_nl(mtr e cc) */
-       p.meterno, cc.eventtypeid, cc.eventdate, cc.programname
-from ORA$PTT_STUDY p
-join centralservices.meters mtr on mtr.meterno = p.meterno
-join centralservices.endpoints e on e.meterid = mtr.meterid
-join centralservices.vw_eventlog cc on cc.endpointid = e.endpointid
-where cc.eventdate >= date '2026-04-01'
-  and cc.eventtypeid in (3,1010,2129,5093,5167,6375, 2130, 4,5168,6641)
-"""
-
-with edw_alchemy_engine.connect() as sql_connection:
-    try:
-        sql_connection.execute(text("drop table ORA$PTT_STUDY"))
-    except Exception:
-        pass
-    sql_connection.execute(text("""
-        create private temporary table ORA$PTT_STUDY (
-            meterno varchar2(20), first_reconfig date
-        ) on commit preserve definition"""))
-    sql_connection.execute(
-        text("insert into ORA$PTT_STUDY (meterno, first_reconfig) values (:meterno, :first_reconfig)"),
-        study_pt.to_dict('records'))
-    out_ev = pd.read_sql(text(query_out), sql_connection)                  # <-- creates out_ev
-
-out_ev.columns = out_ev.columns.str.upper()
-out_ev.to_parquet('out_ev_v2.parquet', index=False)
-
-print("rows:", len(out_ev))
-print(out_ev.merge(grp, on='METERNO').groupby('AFFECTED_FLAG')['METERNO'].nunique())
+model_all = smf.logit('Y ~ C(COHORT_G) + RESTORE_NO_OUTAGE + HOT_DAYS',
+                      data=m4).fit(method='bfgs', maxiter=500, disp=0)
+print(model_all.summary2().tables[1][['Coef.', 'P>|z|']].round(3))
+print(f"pseudo R2 = {model_all.prsquared:.3f}  (cohort + restore was 0.171)")
