@@ -1,5 +1,55 @@
-cohort_risk = (cv_main.groupby('COHORT_G')
-               .agg(n=('METERNO', 'count'), affected=('Y', 'sum'), avg_score=('OOF_SCORE', 'mean'))
-               .sort_values('avg_score', ascending=False))
-cohort_risk['COHORT_TIER'] = range(1, len(cohort_risk) + 1)
-cohort_risk
+def build_study(cases, k=3, seed=42):
+    # every migrated S4E meter with its change date and our label
+    mig = (analysis[['METERNO', 'FIRST_RECONFIG']].drop_duplicates('METERNO')
+           .merge(df[['METERNO', 'LABEL']].drop_duplicates('METERNO'), on='METERNO', how='left')
+           .dropna(subset=['FIRST_RECONFIG']))
+    mig['MIG_WEEK'] = pd.to_datetime(mig['FIRST_RECONFIG']).dt.to_period('W').dt.start_time
+
+    # cases = everything on the list, whatever our label says
+    aff = mig[mig['METERNO'].isin(cases['METERNO'])].copy()
+    need = aff['MIG_WEEK'].value_counts() * k
+
+    # controls = healthy meters that are not on the list, same migration week
+    pool = mig[mig['LABEL'].eq('healthy') & ~mig['METERNO'].isin(cases['METERNO'])]
+    parts, short = [], {}
+    for w, n in need.items():
+        wk = pool[pool['MIG_WEEK'].eq(w)]
+        if len(wk) < n:
+            short[str(w.date())] = n - len(wk)
+        parts.append(wk.sample(n=min(n, len(wk)), random_state=seed))
+    ctrl = pd.concat(parts)
+
+    study = pd.concat([aff.assign(AFFECTED_FLAG='affected'),
+                       ctrl.assign(AFFECTED_FLAG='unaffected')], ignore_index=True)
+
+    print(study['AFFECTED_FLAG'].value_counts().to_dict())
+    print('list meters not found in analysis:', (~cases['METERNO'].isin(mig['METERNO'])).sum())
+    if short:
+        print('weeks short on controls:', short)
+    return study[['METERNO', 'AFFECTED_FLAG', 'FIRST_RECONFIG', 'LABEL', 'MIG_WEEK']]
+
+
+
+
+
+
+
+
+
+grp_new = build_study(eriks_list)          # later: the same line with Erik's real list
+grp_new.to_parquet('grp_new.parquet', index=False)
+
+study_pt = (grp_new[['METERNO', 'AFFECTED_FLAG', 'FIRST_RECONFIG']]
+            .rename(columns={'METERNO': 'meterno', 'AFFECTED_FLAG': 'affected_flag',
+                             'FIRST_RECONFIG': 'first_reconfig'}))
+
+
+
+
+
+
+
+
+
+
+
