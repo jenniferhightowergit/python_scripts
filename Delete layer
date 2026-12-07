@@ -1,24 +1,30 @@
-# Erik's list
-erik = pd.read_excel(r'C:\path\to\erik_lost_push.xlsx')
-erik['METERNO'] = erik['METERNO'].astype(str).str.strip().str.upper()
-erik = erik.drop_duplicates('METERNO')
 
-# our labels
-labels = df[['METERNO', 'LABEL']].drop_duplicates('METERNO').copy()
-labels['METERNO'] = labels['METERNO'].astype(str).str.strip().str.upper()
+FORMULA = 'Y ~ C(COHORT_G) + RESTORE_NO_OUTAGE + HOT_DAYS'
 
-# compare
-chk = erik[['METERNO']].merge(labels, on='METERNO', how='left')
-chk['LABEL'] = chk['LABEL'].fillna('NOT_IN_DF')
+def add_cohort_g(d, min_n=10):
+    d = d.copy()
+    d['COHORT'] = d['COHORT'].astype(str)
+    keep = d['COHORT'].value_counts().loc[lambda s: s >= min_n].index
+    d['COHORT_G'] = d['COHORT'].where(d['COHORT'].isin(keep), 'OTHER')
+    return d
 
-print('Erik meters:', len(erik))
-print(chk['LABEL'].value_counts())
+def cv_scores(d, formula=FORMULA, k=5, seed=42):
+    d = add_cohort_g(d).reset_index(drop=True)
+    d['OOF_SCORE'] = np.nan
+    d['FOLD'] = -1
+    skf = StratifiedKFold(n_splits=k, shuffle=True, random_state=seed)
+    for f, (tr, te) in enumerate(skf.split(d, d['Y'])):
+        train, test = d.iloc[tr], d.iloc[te].copy()
+        # cohorts the fold never saw are scored as OTHER
+        test['COHORT_G'] = test['COHORT_G'].where(test['COHORT_G'].isin(set(train['COHORT_G'])), 'OTHER')
+        fit = smf.logit(formula, data=train).fit(method='bfgs', maxiter=500, disp=0)
+        d.loc[te, 'OOF_SCORE'] = fit.predict(test).values
+        d.loc[te, 'FOLD'] = f
+    return d
 
-# lost_push meters we found that are NOT on Erik's list
-ours_only = labels[labels['LABEL'].eq('lost_push') & ~labels['METERNO'].isin(erik['METERNO'])]
-print('Our lost_push not on Erik list:', len(ours_only))
-
-# save the comparison
-with pd.ExcelWriter('erik_vs_labels.xlsx') as xw:
-    chk.to_excel(xw, sheet_name='erik_with_our_label', index=False)
-    ours_only.to_excel(xw, sheet_name='ours_not_on_erik', index=False)
+def evaluate(cv, name=''):
+    auc = roc_auc_score(cv['Y'], cv['OOF_SCORE'])
+    cv = cv.assign(DECILE=pd.qcut(cv['OOF_SCORE'].rank(method='first'), 10, labels=False) + 1)
+    top = cv.loc[cv['DECILE'] >= 9, 'Y'].sum() / cv['Y'].sum()
+    print(f'{name}  CV AUC: {auc:.3f} | top 20% of scores catch {top:.0%} of affected')
+    return cv
