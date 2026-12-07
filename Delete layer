@@ -1,19 +1,24 @@
-# Erik's list (adjust the file name and column name)
+# Erik's list
 erik = pd.read_excel(r'C:\path\to\erik_lost_push.xlsx')
-erik['METERNO'] = erik['METERNO'].astype(str).str.strip()   # add 'LG' if his file drops it
+erik['METERNO'] = erik['METERNO'].astype(str).str.strip().str.upper()
+erik = erik.drop_duplicates('METERNO')
 
-# change date lookup from analysis
-dates = analysis[['METERNO', 'FIRST_RECONFIG']].drop_duplicates('METERNO')
-score = erik[['METERNO']].drop_duplicates().merge(dates, on='METERNO', how='left')
+# our labels
+labels = df[['METERNO', 'LABEL']].drop_duplicates('METERNO').copy()
+labels['METERNO'] = labels['METERNO'].astype(str).str.strip().str.upper()
 
-# flag meters used in training
-grp = pd.read_parquet('grp_v2.parquet')   # skip if grp is already loaded
-score['IN_TRAINING'] = score['METERNO'].isin(grp.loc[grp['AFFECTED_FLAG'].eq('affected'), 'METERNO'])
+# compare
+chk = erik[['METERNO']].merge(labels, on='METERNO', how='left')
+chk['LABEL'] = chk['LABEL'].fillna('NOT_IN_DF')
 
-print('Erik meters:', len(score))
-print('missing FIRST_RECONFIG:', score['FIRST_RECONFIG'].isna().sum())
-print('in training:', score['IN_TRAINING'].sum())
+print('Erik meters:', len(erik))
+print(chk['LABEL'].value_counts())
 
-# same shape as before, so your existing queries work unchanged
-study_pt = (score.dropna(subset=['FIRST_RECONFIG'])[['METERNO', 'FIRST_RECONFIG']]
-            .rename(columns={'METERNO': 'meterno', 'FIRST_RECONFIG': 'first_reconfig'}))
+# lost_push meters we found that are NOT on Erik's list
+ours_only = labels[labels['LABEL'].eq('lost_push') & ~labels['METERNO'].isin(erik['METERNO'])]
+print('Our lost_push not on Erik list:', len(ours_only))
+
+# save the comparison
+with pd.ExcelWriter('erik_vs_labels.xlsx') as xw:
+    chk.to_excel(xw, sheet_name='erik_with_our_label', index=False)
+    ours_only.to_excel(xw, sheet_name='ours_not_on_erik', index=False)
