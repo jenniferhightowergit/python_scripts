@@ -1,55 +1,18 @@
-def build_study(cases, k=3, seed=42):
-    # every migrated S4E meter with its change date and our label
-    mig = (analysis[['METERNO', 'FIRST_RECONFIG']].drop_duplicates('METERNO')
-           .merge(df[['METERNO', 'LABEL']].drop_duplicates('METERNO'), on='METERNO', how='left')
-           .dropna(subset=['FIRST_RECONFIG']))
-    mig['MIG_WEEK'] = pd.to_datetime(mig['FIRST_RECONFIG']).dt.to_period('W').dt.start_time
+cohort_risk = (cv_main.groupby('COHORT_G')['OOF_SCORE'].mean()
+               .rank(ascending=False, method='dense').astype(int))   # uses all meters, so it reflects true cohort risk
 
-    # cases = everything on the list, whatever our label says
-    aff = mig[mig['METERNO'].isin(cases['METERNO'])].copy()
-    need = aff['MIG_WEEK'].value_counts() * k
+aff_list = cv_main[cv_main['AFFECTED_FLAG'].eq('affected')].copy()
+aff_list['PRIORITY_RANK'] = aff_list['OOF_SCORE'].rank(ascending=False, method='first').astype(int)
+aff_list['COHORT_RANK'] = aff_list['COHORT_G'].map(cohort_risk)
+aff_list['METER_RANK_IN_COHORT'] = (aff_list.groupby('COHORT_G')['OOF_SCORE']
+                                    .rank(ascending=False, method='first').astype(int))
 
-    # controls = healthy meters that are not on the list, same migration week
-    pool = mig[mig['LABEL'].eq('healthy') & ~mig['METERNO'].isin(cases['METERNO'])]
-    parts, short = [], {}
-    for w, n in need.items():
-        wk = pool[pool['MIG_WEEK'].eq(w)]
-        if len(wk) < n:
-            short[str(w.date())] = n - len(wk)
-        parts.append(wk.sample(n=min(n, len(wk)), random_state=seed))
-    ctrl = pd.concat(parts)
+out_cols = ['PRIORITY_RANK', 'COHORT_RANK', 'METER_RANK_IN_COHORT', 'METERNO', 'LABEL',
+            'COHORT_G', 'RESTORE_NO_OUTAGE', 'HOT_DAYS', 'OOF_SCORE']
 
-    study = pd.concat([aff.assign(AFFECTED_FLAG='affected'),
-                       ctrl.assign(AFFECTED_FLAG='unaffected')], ignore_index=True)
+watch = (cv_main[cv_main['AFFECTED_FLAG'].eq('unaffected')]
+         .sort_values('OOF_SCORE', ascending=False).head(25))
 
-    print(study['AFFECTED_FLAG'].value_counts().to_dict())
-    print('list meters not found in analysis:', (~cases['METERNO'].isin(mig['METERNO'])).sum())
-    if short:
-        print('weeks short on controls:', short)
-    return study[['METERNO', 'AFFECTED_FLAG', 'FIRST_RECONFIG', 'LABEL', 'MIG_WEEK']]
-
-
-
-
-
-
-
-
-
-grp_new = build_study(eriks_list)          # later: the same line with Erik's real list
-grp_new.to_parquet('grp_new.parquet', index=False)
-
-study_pt = (grp_new[['METERNO', 'AFFECTED_FLAG', 'FIRST_RECONFIG']]
-            .rename(columns={'METERNO': 'meterno', 'AFFECTED_FLAG': 'affected_flag',
-                             'FIRST_RECONFIG': 'first_reconfig'}))
-
-
-
-
-
-
-
-
-
-
-
+with pd.ExcelWriter('lost_push_priority.xlsx') as xw:
+    aff_list.sort_values('PRIORITY_RANK')[out_cols].to_excel(xw, sheet_name='affected_ranked', index=False)
+    watch[out_cols[3:]].to_excel(xw, sheet_name='watch_list', index=False)
