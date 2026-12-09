@@ -1,58 +1,6 @@
-# risk tier: top 10% = High, next 20% = Medium, rest = Low
-pct = score_feat['SCORE'].rank(pct=True)
-score_feat['RISK_TIER'] = np.select([pct > 0.90, pct > 0.70], ['High', 'Medium'], default='Low')
-
-# how this meter compares with the average unmoved meter (1.0 = average)
-score_feat['RISK_VS_AVG'] = (score_feat['P_REAL'] / score_feat['P_REAL'].mean()).round(1)
-
-# conservative chance, written as "1 in N"
-score_feat['CHANCE_1_IN'] = (1 / score_feat['P_SCALED']).round(-1).astype(int)
-
-
-overall = score_feat['P_REAL'].mean()
-group_summary = (score_feat.groupby(['GROUP_RANK', 'CONFIG_GROUP'])
-                 .agg(**{'Meters': ('METERNO', 'count'),
-                         'High Risk Meters': ('RISK_TIER', lambda s: (s == 'High').sum()),
-                         'Expected Lost Push (like past migrations)': ('P_SCALED', 'sum'),
-                         'Expected Lost Push (model upper estimate)': ('P_REAL', 'sum'),
-                         'Risk vs Average': ('P_REAL', lambda s: s.mean() / overall)})
-                 .reset_index().sort_values('GROUP_RANK'))
-group_summary['% High Risk'] = (group_summary['High Risk Meters'] / group_summary['Meters'] * 100).round(1)
-group_summary = group_summary.round({'Expected Lost Push (like past migrations)': 0,
-                                     'Expected Lost Push (model upper estimate)': 0,
-                                     'Risk vs Average': 2})
-group_summary = group_summary.rename(columns={'GROUP_RANK': 'Group Rank', 'CONFIG_GROUP': 'Config Group'})
-print(group_summary)
+print(train_frame[['METERNO', 'COHORT']].head())
+print((train_frame['COHORT'].astype(str) == train_frame['METERNO'].astype(str).str[:4]).mean())
 
 
 
-
-
-
-how_to_read = pd.DataFrame([
-    ('Group Rank', 'Order to reconfigure groups: 1 = riskiest on average'),
-    ('High Risk Meters', 'Meters in the riskiest 10% of all unmoved meters'),
-    ('Expected Lost Push (like past migrations)', 'Meters likely to lose their push schedule if this group fails at the same rate as past migrations (~0.3%)'),
-    ('Expected Lost Push (model upper estimate)', "Same, using the model's estimate. Treat as the high end"),
-    ('Risk vs Average', '1.00 = average unmoved meter; 1.20 = 20% riskier than average'),
-    ('RISK_TIER', 'High (top 10%), Medium (next 20%), Low (everything else)'),
-    ('RISK_VS_AVG', "This meter's risk compared with the average meter (2.0 = twice as likely)"),
-    ('CHANCE_1_IN', 'Conservative estimate written as odds, e.g. 1 in 150'),
-    ('What drives the score', 'Manufacturing batch (cohort), a recent power loss with no outage alert, and summer heat exposure'),
-], columns=['Column', 'What it means'])
-
-
-
-
-
-
-with pd.ExcelWriter(OUT_XLSX) as xw:
-    group_summary.to_excel(xw, sheet_name='group_summary', index=False)
-    (score_feat.sort_values(['GROUP_RANK', 'COHORT_RANK_IN_GROUP', 'METER_RANK_IN_GROUP_COHORT'])[out_cols]
-     .to_excel(xw, sheet_name='meters_by_group', index=False))
-    how_to_read.to_excel(xw, sheet_name='how_to_read', index=False)
-print('saved:', OUT_XLSX)
-
-
-
-
+score_feat['COHORT'] = score_feat['METERNO'].astype(str).str[:4]
