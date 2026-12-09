@@ -1,31 +1,23 @@
-from statsmodels.iolib.smpickle import load_pickle
-model_orig = load_pickle(r"C:\Users\UMUE\Documents\ES4E LOST PUSH SCHEDULE\model_original.pickle")
-print(model_orig.prsquared)          # should print 0.2246
+import uuid
 
-# the cohort groups this model learned, and its training share of affected meters
-train_frame = model_orig.model.data.frame
-orig_levels = set(train_frame['COHORT_G'].astype(str))
-print(sorted(orig_levels))
-orig_rate = train_frame['Y'].mean()
+def run_sql(sql, grp):
+    """Load grp into a fresh private temp table, run sql against it, return df."""
+    pt = (grp[['METERNO', 'AFFECTED_FLAG', 'FIRST_RECONFIG']]
+          .rename(columns=str.lower).to_dict('records'))
+    tbl = f"ORA$PTT_S{uuid.uuid4().hex[:10].upper()}"      # unique name every call
+    sql = sql.replace('ORA$PTT_STUDY', tbl)                # queries still say ORA$PTT_STUDY
 
-
-
-print(score_feat['COHORT'].astype(str).value_counts().head(10))
-
-
-
-score_feat['COHORT'] = score_feat['METERNO'].astype(str).str[:4]
-
-
-
-
-score_feat['COHORT_G'] = (score_feat['COHORT'].astype(str)
-                          .where(lambda s: s.isin(orig_levels), 'OTHER'))
-score_feat['SCORE'] = model_orig.predict(score_feat)
-
-real_rate = df['LABEL'].eq('lost_push').sum() / df['MOVED'].eq('Y').sum()
-offset = np.log(real_rate / (1 - real_rate)) - np.log(orig_rate / (1 - orig_rate))
-lo = np.log(score_feat['SCORE'] / (1 - score_feat['SCORE']))
-score_feat['P_REAL'] = 1 / (1 + np.exp(-(lo + offset)))
-
-score_feat = score_feat[~score_feat['CONFIG_GROUP'].str.contains('S4E GROUP B', na=False)].copy()
+    with edw_alchemy_engine.connect() as conn:
+        conn.execute(text(f"""
+            create private temporary table {tbl} (
+                meterno varchar2(20), affected_flag varchar2(20), first_reconfig date
+            ) on commit preserve definition"""))
+        conn.execute(text(f"insert into {tbl} (meterno, affected_flag, first_reconfig) "
+                          "values (:meterno, :affected_flag, :first_reconfig)"), pt)
+        out = pd.read_sql(text(sql), conn)
+        try:
+            conn.execute(text(f"drop table {tbl}"))         # tidy up; harmless if it fails
+        except Exception:
+            conn.rollback()
+    out.columns = out.columns.str.upper()
+    return out
