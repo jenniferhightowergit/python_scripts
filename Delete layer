@@ -1,16 +1,29 @@
-feat_chk = build_features(grp_score)
-gone = feat_chk[feat_chk['METERNO'].isin(missing['METERNO'])]
-print(gone[['COHORT', 'RESTORE_NO_OUTAGE', 'HOT_DAYS']].isna().sum())
-print(gone.groupby('CONFIG_GROUP')[['COHORT', 'HOT_DAYS']].apply(lambda d: d.isna().sum()))
-
- 
-
+# 1. fill blanks instead of dropping meters (flagged)
 score_feat['HEAT_IMPUTED'] = score_feat['HOT_DAYS'].isna()
 score_feat['HOT_DAYS'] = score_feat['HOT_DAYS'].fillna(m4['HOT_DAYS'].median())
-
 score_feat['COHORT_UNKNOWN'] = score_feat['COHORT'].isna()
 score_feat['COHORT'] = score_feat['COHORT'].fillna('UNKNOWN')
-
 score_feat['RESTORE_NO_OUTAGE'] = score_feat['RESTORE_NO_OUTAGE'].fillna(0).astype(int)
 
-print(len(score_feat), score_feat[['HEAT_IMPUTED', 'COHORT_UNKNOWN']].sum().to_dict())
+# 2. map cohorts to the groups the model learned; OTHER/unknown scored as the baseline cohort
+m4g = add_cohort_g(m4)
+train_levels = set(m4g['COHORT_G'])
+ref_level = sorted(train_levels - {'OTHER'})[0]
+score_feat['COHORT_G'] = (score_feat['COHORT'].astype(str)
+                          .where(lambda s: s.isin(train_levels), 'OTHER'))
+score_feat['COHORT_UNKNOWN'] = score_feat['COHORT_UNKNOWN'] | score_feat['COHORT_G'].eq('OTHER')
+score_feat.loc[score_feat['COHORT_G'].eq('OTHER'), 'COHORT_G'] = ref_level
+
+# 3. score
+score_feat['SCORE'] = fit_all.predict(score_feat)
+
+# 4. real-world probability and conservative version
+real_rate = df['LABEL'].eq('lost_push').sum() / df['MOVED'].eq('Y').sum()
+train_rate = m4['Y'].mean()
+offset = np.log(real_rate / (1 - real_rate)) - np.log(train_rate / (1 - train_rate))
+lo = np.log(score_feat['SCORE'] / (1 - score_feat['SCORE']))
+score_feat['P_REAL'] = 1 / (1 + np.exp(-(lo + offset)))
+score_feat['P_SCALED'] = score_feat['P_REAL'] * (real_rate / score_feat['P_REAL'].mean())
+
+print(len(score_feat), '| blank scores:', score_feat['SCORE'].isna().sum())
+print(score_feat['CONFIG_GROUP'].value_counts())
