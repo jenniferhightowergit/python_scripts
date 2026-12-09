@@ -1,24 +1,33 @@
-def prep(d, key, cols):
-    """Upper-case column names, keep needed columns, clean the key, one row per key."""
-    d = d.copy()
-    d.columns = d.columns.str.upper()
-    d = d[[key] + [c for c in cols if c != key]]
-    d[key] = d[key].astype(str).str.strip().str.upper()
-    return d.drop_duplicates(key, keep='last')
+# everything the model trained on, saved inside the pickle
+train_frame  = model_orig.model.data.frame
+train_levels = set(train_frame['COHORT_G'].astype(str))
+print('model cohort levels:', sorted(train_levels))
+print('scoring cohorts:', score_feat['COHORT'].astype(str).value_counts().head(5).to_dict())
 
-mtr  = prep(df_alltown,  'METERNO',    ['ADDRESS1', 'FORMNO', 'MTRVOLTS', 'PREM_H', 'OP_AREA_CD'])
-loc  = prep(df_location, 'ESI_LOC',    ['LATITUDE', 'LONGITUDE', 'ZIP'])
-tech = prep(mtrtech,     'OP_AREA_CD', ['D_GROUP', 'DGROUP_NAME', 'METER TECH',
-                                        'METER_TECH_NAME', 'METER_TECH_MANAGER'])
+# 1. fill blanks instead of dropping meters (flagged)
+score_feat['HEAT_IMPUTED'] = score_feat['HOT_DAYS'].isna()
+score_feat['HOT_DAYS'] = score_feat['HOT_DAYS'].fillna(train_frame['HOT_DAYS'].median())
+score_feat['COHORT_UNKNOWN'] = score_feat['COHORT'].isna()
+score_feat['COHORT'] = score_feat['COHORT'].fillna('UNKNOWN')
+score_feat['RESTORE_NO_OUTAGE'] = score_feat['RESTORE_NO_OUTAGE'].fillna(0).astype(int)
 
-# clean the join keys once
-mtr['PREM_H'] = mtr['PREM_H'].astype(str).str.strip().str.upper()
-mtr['OP_AREA_CD'] = mtr['OP_AREA_CD'].astype(str).str.strip().str.upper()
+# 2. map cohorts to the model's groups; OTHER/unknown scored as the baseline cohort
+ref_level = sorted(train_levels - {'OTHER'})[0]
+score_feat['COHORT_G'] = (score_feat['COHORT'].astype(str)
+                          .where(lambda s: s.isin(train_levels), 'OTHER'))
+score_feat['COHORT_UNKNOWN'] = score_feat['COHORT_UNKNOWN'] | score_feat['COHORT_G'].eq('OTHER')
+score_feat.loc[score_feat['COHORT_G'].eq('OTHER'), 'COHORT_G'] = ref_level
 
-score_map = (score_feat
-             .merge(mtr,  on='METERNO', how='left')
-             .merge(loc,  left_on='PREM_H', right_on='ESI_LOC', how='left')
-             .merge(tech, on='OP_AREA_CD', how='left'))
+# 3. score
+score_feat['SCORE'] = model_orig.predict(score_feat)
 
-print(len(score_feat), '->', len(score_map))          # must match
-print(score_map[['ADDRESS1', 'LATITUDE', 'METER_TECH_NAME']].isna().sum())
+# 4. real-world and conservative probabilities
+real_rate  = df['LABEL'].eq('lost_push').sum() / df['MOVED'].eq('Y').sum()
+train_rate = train_frame['Y'].mean()
+offset = np.log(real_rate / (1 - real_rate)) - np.log(train_rate / (1 - train_rate))
+lo = np.log(score_feat['SCORE'] / (1 - score_feat['SCORE']))
+score_feat['P_REAL'] = 1 / (1 + np.exp(-(lo + offset)))
+score_feat['P_SCALED'] = score_feat['P_REAL'] * (real_rate / score_feat['P_REAL'].mean())
+
+print(len(score_feat), '| blank scores:', score_feat['SCORE'].isna().sum(),
+      '| unknown cohort:', score_feat['COHORT_UNKNOWN'].sum())
