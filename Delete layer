@@ -1,6 +1,50 @@
-print(train_frame[['METERNO', 'COHORT']].head())
-print((train_frame['COHORT'].astype(str) == train_frame['METERNO'].astype(str).str[:4]).mean())
+grp = (score_feat.groupby('CONFIG_GROUP')['RISK_TIER']
+       .value_counts().unstack(fill_value=0)
+       .reindex(columns=['High', 'Medium', 'Low'], fill_value=0))
+grp['Meters'] = grp.sum(axis=1)
+grp['% High Risk'] = (grp['High'] / grp['Meters'] * 100).round(1)
+grp = grp.sort_values('% High Risk', ascending=False).reset_index()
+grp.insert(0, 'Priority', range(1, len(grp) + 1))
+group_simple = grp[['Priority', 'CONFIG_GROUP', 'Meters', 'High', 'Medium', 'Low', '% High Risk']] \
+               .rename(columns={'CONFIG_GROUP': 'Config Group'})
+print(group_simple)
+
+
+cohort_avg = score_feat.groupby('COHORT_G')['P_REAL'].transform('mean')
+risky_cohort = cohort_avg > score_feat['P_REAL'].mean()
+hot = score_feat['HOT_DAYS'] >= score_feat['HOT_DAYS'].quantile(0.75)
+restore = score_feat['RESTORE_NO_OUTAGE'].eq(1)
+
+score_feat['WHY'] = (pd.Series(np.where(risky_cohort, 'Higher-risk batch; ', ''), index=score_feat.index)
+                     + np.where(restore, 'Recent power loss with no outage alert; ', '')
+                     + np.where(hot, 'High heat area', '')).str.rstrip('; ')
+score_feat.loc[score_feat['WHY'].eq(''), 'WHY'] = 'No major risk factors'
 
 
 
-score_feat['COHORT'] = score_feat['METERNO'].astype(str).str[:4]
+score_feat['GROUP_PRIORITY'] = score_feat['CONFIG_GROUP'].map(dict(zip(group_simple['Config Group'], group_simple['Priority'])))
+score_feat['TIER_ORDER'] = score_feat['RISK_TIER'].map({'High': 1, 'Medium': 2, 'Low': 3})
+meters_simple = score_feat.sort_values(['GROUP_PRIORITY', 'TIER_ORDER', 'SCORE'], ascending=[True, True, False]).copy()
+meters_simple['SCHEDULE_ORDER'] = meters_simple.groupby('CONFIG_GROUP').cumcount() + 1
+
+show = ['GROUP_PRIORITY', 'CONFIG_GROUP', 'SCHEDULE_ORDER', 'RISK_TIER', 'WHY', 'METERNO', 'COHORT',
+        'ADDRESS1', 'ZIP', 'LATITUDE', 'LONGITUDE', 'FORMNO', 'D_GROUP', 'DGROUP_NAME',
+        'METER_TECH_NAME', 'METER_TECH_MANAGER']
+show = [c for c in show if c in meters_simple.columns]
+
+
+how_to_read = pd.DataFrame([
+    ('Priority', 'Order to reconfigure the config groups: 1 = most high-risk meters'),
+    ('Risk tier', 'High = riskiest 10% of unmoved meters, Medium = next 20%, Low = the rest'),
+    ('Schedule order', 'Suggested order within each group: High first, riskiest first'),
+    ('Why', 'What made the meter risky: an older manufacturing batch, a recent power loss that did not send an outage alert, or a hot location'),
+    ('Small groups', 'Config A (36) and Commercial 2 (123) are small; their results are less certain'),
+], columns=['Column', 'What it means'])
+
+with pd.ExcelWriter(OUT_XLSX) as xw:
+    group_simple.to_excel(xw, sheet_name='group_priority', index=False)
+    meters_simple[show].to_excel(xw, sheet_name='meter_schedule', index=False)
+    how_to_read.to_excel(xw, sheet_name='how_to_read', index=False)
+    meters_simple[show + ['SCORE', 'P_REAL', 'P_SCALED', 'HOT_DAYS', 'RESTORE_NO_OUTAGE',
+                          'COHORT_UNKNOWN', 'HEAT_IMPUTED']].to_excel(xw, sheet_name='technical', index=False)
+print('saved:', OUT_XLSX)
