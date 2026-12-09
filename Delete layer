@@ -1,1 +1,6 @@
 print(score_feat.loc[score_feat['CONFIG_GROUP'].str.contains('CONFIGURATION A'), 'COHORT_G'].value_counts())
+
+
+
+print('scoring set restore-no-outage rate:', score_feat['RESTORE_NO_OUTAGE'].mean().round(3))
+print('training healthy restore-no-outage rate:', m4.loc[m4['Y'].eq(0), 'RESTORE_NO_OUTAGE'].mean().round(3))
