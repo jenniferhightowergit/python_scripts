@@ -1,18 +1,16 @@
-# group rank: one number per config group
-score_feat['GROUP_RANK'] = (score_feat.groupby('CONFIG_GROUP')['SCORE'].transform('mean')
-                            .rank(ascending=False, method='dense').astype(int))
+feat_chk = build_features(grp_score)
+gone = feat_chk[feat_chk['METERNO'].isin(missing['METERNO'])]
+print(gone[['COHORT', 'RESTORE_NO_OUTAGE', 'HOT_DAYS']].isna().sum())
+print(gone.groupby('CONFIG_GROUP')[['COHORT', 'HOT_DAYS']].apply(lambda d: d.isna().sum()))
 
-# cohort rank within group: one number per cohort inside each group
-score_feat['COHORT_MEAN_IN_GROUP'] = (score_feat.groupby(['CONFIG_GROUP', 'COHORT_G'], dropna=False)['SCORE']
-                                      .transform('mean'))
-score_feat['COHORT_RANK_IN_GROUP'] = (score_feat.groupby('CONFIG_GROUP')['COHORT_MEAN_IN_GROUP']
-                                      .rank(ascending=False, method='dense').astype(int))
 
-# meter ranks
-score_feat['METER_RANK_IN_GROUP'] = (score_feat.groupby('CONFIG_GROUP')['SCORE']
-                                     .rank(ascending=False, method='first').astype(int))
-score_feat['METER_RANK_IN_GROUP_COHORT'] = (score_feat.groupby(['CONFIG_GROUP', 'COHORT_G'], dropna=False)['SCORE']
-                                            .rank(ascending=False, method='first').astype(int))
-score_feat['RANK'] = score_feat['SCORE'].rank(ascending=False, method='first').astype(int)
 
-print(len(score_feat), score_feat['CONFIG_GROUP'].value_counts())   # Config A should be back
+score_feat['HEAT_IMPUTED'] = score_feat['HOT_DAYS'].isna()
+score_feat['HOT_DAYS'] = score_feat['HOT_DAYS'].fillna(m4['HOT_DAYS'].median())
+
+score_feat['COHORT_UNKNOWN'] = score_feat['COHORT'].isna()
+score_feat['COHORT'] = score_feat['COHORT'].fillna('UNKNOWN')
+
+score_feat['RESTORE_NO_OUTAGE'] = score_feat['RESTORE_NO_OUTAGE'].fillna(0).astype(int)
+
+print(len(score_feat), score_feat[['HEAT_IMPUTED', 'COHORT_UNKNOWN']].sum().to_dict())
