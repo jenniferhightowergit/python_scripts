@@ -3,7 +3,7 @@ gone = feat_chk[feat_chk['METERNO'].isin(missing['METERNO'])]
 print(gone[['COHORT', 'RESTORE_NO_OUTAGE', 'HOT_DAYS']].isna().sum())
 print(gone.groupby('CONFIG_GROUP')[['COHORT', 'HOT_DAYS']].apply(lambda d: d.isna().sum()))
 
-
+ 
 
 score_feat['HEAT_IMPUTED'] = score_feat['HOT_DAYS'].isna()
 score_feat['HOT_DAYS'] = score_feat['HOT_DAYS'].fillna(m4['HOT_DAYS'].median())
