@@ -1,21 +1,15 @@
-# load Erik's new list (adjust the path and column name to his file)
-eriks_list = pd.read_excel(r"C:\path\to\eriks_115.xlsx")
-eriks_list = eriks_list.rename(columns={'MR_MDVC_NUMBER': 'METERNO'})
-eriks_list['METERNO'] = eriks_list['METERNO'].astype(str).str.strip().str.upper()
-eriks_list = eriks_list.drop_duplicates('METERNO')
+# 1. drop Group B (and removed meters) after scoring, before ranking
+score_feat = score_feat[~score_feat['CONFIG_GROUP'].str.contains('S4E GROUP B', na=False)].copy()
+print(score_feat['CONFIG_GROUP'].value_counts())
 
-# match to df
-cfg = eriks_list[['METERNO']].merge(
-    df[['METERNO', 'CONFIG_GROUP', 'LABEL', 'STATUS']].drop_duplicates('METERNO'),
-    on='METERNO', how='left')
-cfg['CONFIG_GROUP'] = cfg['CONFIG_GROUP'].fillna('NOT_IN_DF')
-
-print('Erik meters:', len(eriks_list))
-print('\nConfig groups:')
-print(cfg['CONFIG_GROUP'].value_counts())
-print('\nConfig group x our label:')
-print(pd.crosstab(cfg['CONFIG_GROUP'], cfg['LABEL'].fillna('NOT_IN_DF'), margins=True))
-print('\nStatus:')
-print(cfg['STATUS'].value_counts(dropna=False))
-
-cfg.to_excel('erik_115_config_check.xlsx', index=False)
+# 2. ranks
+score_feat['RANK'] = score_feat['SCORE'].rank(ascending=False, method='first').astype(int)
+score_feat['GROUP_RANK'] = (score_feat.groupby('CONFIG_GROUP')['SCORE']
+                            .rank(ascending=False, method='first').astype(int))
+cohort_rank = (score_feat.groupby('COHORT_G')['SCORE'].mean()
+               .rank(ascending=False, method='dense').astype(int))
+score_feat['COHORT_RANK'] = score_feat['COHORT_G'].map(cohort_rank)
+score_feat['METER_RANK_IN_COHORT'] = (score_feat.groupby('COHORT_G')['SCORE']
+                                      .rank(ascending=False, method='first').astype(int))
+score_feat['METER_RANK_IN_GROUP_COHORT'] = (score_feat.groupby(['CONFIG_GROUP', 'COHORT_G'])['SCORE']
+                                            .rank(ascending=False, method='first').astype(int))
