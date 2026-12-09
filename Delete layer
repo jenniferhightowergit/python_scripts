@@ -1,7 +1,7 @@
-print('HOT_DAYS mean  - scoring:', score_feat['HOT_DAYS'].mean().round(1),
-      '| training healthy:', m4.loc[m4['Y'].eq(0), 'HOT_DAYS'].mean().round(1))
-print('\nCohort mix - scoring:');          print(score_feat['COHORT_G'].value_counts(normalize=True).round(3))
-print('\nCohort mix - training healthy:'); print(add_cohort_g(m4).loc[lambda d: d['Y'].eq(0), 'COHORT_G'].value_counts(normalize=True).round(3))
+score_feat['P_SCALED'] = score_feat['P_REAL'] * (real_rate / score_feat['P_REAL'].mean())
+print(score_feat.groupby('CONFIG_GROUP')['P_SCALED'].sum().round(1))
 
 
-
+print(score_feat['CONFIG_GROUP'].value_counts(dropna=False))
+print(score_feat.loc[score_feat['CONFIG_GROUP'].str.contains('A$', na=False),
+                     ['CONFIG_GROUP', 'COHORT', 'COHORT_G', 'SCORE']].head(10))
