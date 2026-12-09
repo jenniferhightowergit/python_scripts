@@ -1,34 +1,11 @@
-def pull_assets(pt):
-    with edw_alchemy_engine.connect() as conn:
-        try:
-            conn.execute(text("drop table ORA$PTT_STUDY"))
-        except Exception:
-            pass
-        conn.execute(text("""
-            create private temporary table ORA$PTT_STUDY (
-                meterno varchar2(20),
-                affected_flag varchar2(20),
-                first_reconfig date
-            ) on commit preserve definition"""))
-        conn.execute(text("insert into ORA$PTT_STUDY (meterno, affected_flag, first_reconfig) "
-                          "values (:meterno, :affected_flag, :first_reconfig)"),
-                     pt.to_dict('records'))
-        out = pd.read_sql(text(query), conn)   # your existing assets query
-    out.columns = out.columns.str.upper()
-    return out.drop_duplicates('METERNO')
+score_pop = df[df['LABEL'].eq('not_yet_moved')
+               & ~df['CONFIG_GROUP'].str.contains('S4E GROUP B', na=False)
+               & ~df['STATUS'].str.upper().eq('INVENTORY')][['METERNO', 'CONFIG_GROUP', 'STATUS']].copy()
+print(len(score_pop))
+print(score_pop['CONFIG_GROUP'].value_counts())
 
 
-
-
-cases = df.loc[df['LABEL'].eq('lost_push'), ['METERNO']]
-grp_new = build_study(cases)
-study_pt = (grp_new[['METERNO', 'AFFECTED_FLAG', 'FIRST_RECONFIG']]
-            .rename(columns={'METERNO': 'meterno', 'AFFECTED_FLAG': 'affected_flag',
-                             'FIRST_RECONFIG': 'first_reconfig'}))
-assets = pull_assets(study_pt)
-
-
-score_pt = (score_pop[['METERNO']].rename(columns={'METERNO': 'meterno'})
-            .assign(affected_flag='score', first_reconfig=pd.Timestamp('2026-12-09')))
-assets_score = pull_assets(score_pt)
-
+real_rate = df['LABEL'].eq('lost_push').sum() / df['MOVED'].eq('Y').sum()
+offset = np.log(real_rate / (1 - real_rate)) - np.log(0.25 / 0.75)
+# later, once score_pop has a SCORE column:
+# score_pop['P_REAL'] = 1 / (1 + np.exp(-(np.log(score_pop['SCORE'] / (1 - score_pop['SCORE'])) + offset)))
