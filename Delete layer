@@ -1,11 +1,36 @@
-score_pop = df[df['LABEL'].eq('not_yet_moved')
-               & ~df['CONFIG_GROUP'].str.contains('S4E GROUP B', na=False)
-               & ~df['STATUS'].str.upper().eq('INVENTORY')][['METERNO', 'CONFIG_GROUP', 'STATUS']].copy()
-print(len(score_pop))
-print(score_pop['CONFIG_GROUP'].value_counts())
+
+score_feat = assets_score[['METERNO', 'COHORT']].merge(
+    score_pop[['METERNO', 'CONFIG_GROUP']], on='METERNO', how='left')
+print(score_feat.shape)
 
 
-real_rate = df['LABEL'].eq('lost_push').sum() / df['MOVED'].eq('Y').sum()
-offset = np.log(real_rate / (1 - real_rate)) - np.log(0.25 / 0.75)
-# later, once score_pop has a SCORE column:
-# score_pop['P_REAL'] = 1 / (1 + np.exp(-(np.log(score_pop['SCORE'] / (1 - score_pop['SCORE'])) + offset)))
+train_levels = set(m4g['COHORT_G'])
+score_feat['COHORT_G'] = (score_feat['COHORT'].astype(str)
+                          .where(lambda s: s.isin(train_levels), 'OTHER'))
+score_feat['SCORE'] = fit_all.predict(score_feat)
+
+# overall
+score_feat['RANK'] = score_feat['SCORE'].rank(ascending=False, method='first').astype(int)
+
+# within config group (Edmundo's view)
+score_feat['GROUP_RANK'] = (score_feat.groupby('CONFIG_GROUP')['SCORE']
+                            .rank(ascending=False, method='first').astype(int))
+
+# cohort tier and meter rank in cohort (same as before)
+cohort_rank = (score_feat.groupby('COHORT_G')['SCORE'].mean()
+               .rank(ascending=False, method='dense').astype(int))
+score_feat['COHORT_RANK'] = score_feat['COHORT_G'].map(cohort_rank)
+score_feat['METER_RANK_IN_COHORT'] = (score_feat.groupby('COHORT_G')['SCORE']
+                                      .rank(ascending=False, method='first').astype(int))
+
+
+
+lo = np.log(score_feat['SCORE'] / (1 - score_feat['SCORE']))
+score_feat['P_REAL'] = 1 / (1 + np.exp(-(lo + offset)))
+
+group_summary = (score_feat.groupby('CONFIG_GROUP')
+                 .agg(meters=('METERNO', 'count'),
+                      avg_score=('SCORE', 'mean'),
+                      expected_lost=('P_REAL', 'sum'),
+                      top_10pct=('SCORE', lambda s: (s >= score_feat['SCORE'].quantile(0.9)).sum()))
+                 .sort_values('avg_score', ascending=False))
