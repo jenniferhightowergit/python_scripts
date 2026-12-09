@@ -1,36 +1,85 @@
+# =====================================================================
+# ES4e lost push - build assets_score for the scoring set (unmoved meters)
+# Requires (run earlier cells first after a kernel restart):
+#   - df          : full S4E labeled table (METERNO, LABEL, CONFIG_GROUP, STATUS)
+#   - edw_alchemy_engine
+#   - query       : your existing assets SQL (selects from ORA$PTT_STUDY p)
+# =====================================================================
 
+import inspect
+import pandas as pd
+from sqlalchemy import text
+
+# ---------------------------------------------------------------------
+# 0. Sanity check: required objects exist
+# ---------------------------------------------------------------------
+for name in ['df', 'edw_alchemy_engine', 'query']:
+    print(f'{name:20} ->', 'OK' if name in globals() else 'MISSING - run the earlier cell first')
+
+# ---------------------------------------------------------------------
+# 1. Scoring population: not yet moved, not Group B, not removed
+# ---------------------------------------------------------------------
+score_pop = df[df['LABEL'].eq('not_yet_moved')
+               & ~df['CONFIG_GROUP'].str.contains('S4E GROUP B', na=False)
+               & ~df['STATUS'].str.upper().eq('INVENTORY')][['METERNO', 'CONFIG_GROUP', 'STATUS']].copy()
+print('score_pop:', len(score_pop))
+print(score_pop['CONFIG_GROUP'].value_counts())
+
+# ---------------------------------------------------------------------
+# 2. Temp-table input (same 3 columns the PTT expects)
+# ---------------------------------------------------------------------
+score_pt = (score_pop[['METERNO']]
+            .rename(columns={'METERNO': 'meterno'})
+            .assign(affected_flag='score',
+                    first_reconfig=pd.Timestamp('2026-12-09')))
+print('score_pt columns:', score_pt.columns.tolist())
+
+
+# ---------------------------------------------------------------------
+# 3. Assets function (COHORT built in, with debug prints)
+# ---------------------------------------------------------------------
+def pull_assets(pt):
+    with edw_alchemy_engine.connect() as conn:
+        try:
+            conn.execute(text("drop table ORA$PTT_STUDY"))
+        except Exception:
+            pass
+        conn.execute(text("""
+            create private temporary table ORA$PTT_STUDY (
+                meterno varchar2(20),
+                affected_flag varchar2(20),
+                first_reconfig date
+            ) on commit preserve definition"""))
+        conn.execute(text("insert into ORA$PTT_STUDY (meterno, affected_flag, first_reconfig) "
+                          "values (:meterno, :affected_flag, :first_reconfig)"),
+                     pt.to_dict('records'))
+        out = pd.read_sql(text(query), conn)
+
+    print('  [pull_assets] raw columns:', out.columns.tolist())
+    out.columns = out.columns.str.upper()
+    out = out.drop_duplicates('METERNO')
+
+    # cohort = first 4 digits of the meter number (Maximo serialnum = meterno without 'LG')
+    out['COHORT'] = out['METERNO'].astype(str).str[:4]
+
+    print('  [pull_assets] final columns:', out.columns.tolist())
+    return out
+
+
+print('function has COHORT line:', 'COHORT' in inspect.getsource(pull_assets))
+
+# ---------------------------------------------------------------------
+# 4. Pull assets for the scoring set
+# ---------------------------------------------------------------------
+assets_score = pull_assets(score_pt)
+print('assets_score:', assets_score.shape)
+print('COHORT in assets_score:', 'COHORT' in assets_score.columns)
+print(assets_score['COHORT'].value_counts().head(10))
+
+# ---------------------------------------------------------------------
+# 5. Base scoring table (restore + heat get merged on later)
+# ---------------------------------------------------------------------
 score_feat = assets_score[['METERNO', 'COHORT']].merge(
     score_pop[['METERNO', 'CONFIG_GROUP']], on='METERNO', how='left')
-print(score_feat.shape)
-
-
-train_levels = set(m4g['COHORT_G'])
-score_feat['COHORT_G'] = (score_feat['COHORT'].astype(str)
-                          .where(lambda s: s.isin(train_levels), 'OTHER'))
-score_feat['SCORE'] = fit_all.predict(score_feat)
-
-# overall
-score_feat['RANK'] = score_feat['SCORE'].rank(ascending=False, method='first').astype(int)
-
-# within config group (Edmundo's view)
-score_feat['GROUP_RANK'] = (score_feat.groupby('CONFIG_GROUP')['SCORE']
-                            .rank(ascending=False, method='first').astype(int))
-
-# cohort tier and meter rank in cohort (same as before)
-cohort_rank = (score_feat.groupby('COHORT_G')['SCORE'].mean()
-               .rank(ascending=False, method='dense').astype(int))
-score_feat['COHORT_RANK'] = score_feat['COHORT_G'].map(cohort_rank)
-score_feat['METER_RANK_IN_COHORT'] = (score_feat.groupby('COHORT_G')['SCORE']
-                                      .rank(ascending=False, method='first').astype(int))
-
-
-
-lo = np.log(score_feat['SCORE'] / (1 - score_feat['SCORE']))
-score_feat['P_REAL'] = 1 / (1 + np.exp(-(lo + offset)))
-
-group_summary = (score_feat.groupby('CONFIG_GROUP')
-                 .agg(meters=('METERNO', 'count'),
-                      avg_score=('SCORE', 'mean'),
-                      expected_lost=('P_REAL', 'sum'),
-                      top_10pct=('SCORE', lambda s: (s >= score_feat['SCORE'].quantile(0.9)).sum()))
-                 .sort_values('avg_score', ascending=False))
+print('score_feat:', score_feat.shape)
+print(score_feat.head())
