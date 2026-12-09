@@ -1,18 +1,34 @@
-cohort_risk = (cv_main.groupby('COHORT_G')['OOF_SCORE'].mean()
-               .rank(ascending=False, method='dense').astype(int))   # uses all meters, so it reflects true cohort risk
+def pull_assets(pt):
+    with edw_alchemy_engine.connect() as conn:
+        try:
+            conn.execute(text("drop table ORA$PTT_STUDY"))
+        except Exception:
+            pass
+        conn.execute(text("""
+            create private temporary table ORA$PTT_STUDY (
+                meterno varchar2(20),
+                affected_flag varchar2(20),
+                first_reconfig date
+            ) on commit preserve definition"""))
+        conn.execute(text("insert into ORA$PTT_STUDY (meterno, affected_flag, first_reconfig) "
+                          "values (:meterno, :affected_flag, :first_reconfig)"),
+                     pt.to_dict('records'))
+        out = pd.read_sql(text(query), conn)   # your existing assets query
+    out.columns = out.columns.str.upper()
+    return out.drop_duplicates('METERNO')
 
-aff_list = cv_main[cv_main['AFFECTED_FLAG'].eq('affected')].copy()
-aff_list['PRIORITY_RANK'] = aff_list['OOF_SCORE'].rank(ascending=False, method='first').astype(int)
-aff_list['COHORT_RANK'] = aff_list['COHORT_G'].map(cohort_risk)
-aff_list['METER_RANK_IN_COHORT'] = (aff_list.groupby('COHORT_G')['OOF_SCORE']
-                                    .rank(ascending=False, method='first').astype(int))
 
-out_cols = ['PRIORITY_RANK', 'COHORT_RANK', 'METER_RANK_IN_COHORT', 'METERNO', 'LABEL',
-            'COHORT_G', 'RESTORE_NO_OUTAGE', 'HOT_DAYS', 'OOF_SCORE']
 
-watch = (cv_main[cv_main['AFFECTED_FLAG'].eq('unaffected')]
-         .sort_values('OOF_SCORE', ascending=False).head(25))
 
-with pd.ExcelWriter('lost_push_priority.xlsx') as xw:
-    aff_list.sort_values('PRIORITY_RANK')[out_cols].to_excel(xw, sheet_name='affected_ranked', index=False)
-    watch[out_cols[3:]].to_excel(xw, sheet_name='watch_list', index=False)
+cases = df.loc[df['LABEL'].eq('lost_push'), ['METERNO']]
+grp_new = build_study(cases)
+study_pt = (grp_new[['METERNO', 'AFFECTED_FLAG', 'FIRST_RECONFIG']]
+            .rename(columns={'METERNO': 'meterno', 'AFFECTED_FLAG': 'affected_flag',
+                             'FIRST_RECONFIG': 'first_reconfig'}))
+assets = pull_assets(study_pt)
+
+
+score_pt = (score_pop[['METERNO']].rename(columns={'METERNO': 'meterno'})
+            .assign(affected_flag='score', first_reconfig=pd.Timestamp('2026-12-09')))
+assets_score = pull_assets(score_pt)
+
