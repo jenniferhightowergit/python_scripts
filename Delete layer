@@ -1,33 +1,58 @@
-# everything the model trained on, saved inside the pickle
-train_frame  = model_orig.model.data.frame
-train_levels = set(train_frame['COHORT_G'].astype(str))
-print('model cohort levels:', sorted(train_levels))
-print('scoring cohorts:', score_feat['COHORT'].astype(str).value_counts().head(5).to_dict())
+# risk tier: top 10% = High, next 20% = Medium, rest = Low
+pct = score_feat['SCORE'].rank(pct=True)
+score_feat['RISK_TIER'] = np.select([pct > 0.90, pct > 0.70], ['High', 'Medium'], default='Low')
 
-# 1. fill blanks instead of dropping meters (flagged)
-score_feat['HEAT_IMPUTED'] = score_feat['HOT_DAYS'].isna()
-score_feat['HOT_DAYS'] = score_feat['HOT_DAYS'].fillna(train_frame['HOT_DAYS'].median())
-score_feat['COHORT_UNKNOWN'] = score_feat['COHORT'].isna()
-score_feat['COHORT'] = score_feat['COHORT'].fillna('UNKNOWN')
-score_feat['RESTORE_NO_OUTAGE'] = score_feat['RESTORE_NO_OUTAGE'].fillna(0).astype(int)
+# how this meter compares with the average unmoved meter (1.0 = average)
+score_feat['RISK_VS_AVG'] = (score_feat['P_REAL'] / score_feat['P_REAL'].mean()).round(1)
 
-# 2. map cohorts to the model's groups; OTHER/unknown scored as the baseline cohort
-ref_level = sorted(train_levels - {'OTHER'})[0]
-score_feat['COHORT_G'] = (score_feat['COHORT'].astype(str)
-                          .where(lambda s: s.isin(train_levels), 'OTHER'))
-score_feat['COHORT_UNKNOWN'] = score_feat['COHORT_UNKNOWN'] | score_feat['COHORT_G'].eq('OTHER')
-score_feat.loc[score_feat['COHORT_G'].eq('OTHER'), 'COHORT_G'] = ref_level
+# conservative chance, written as "1 in N"
+score_feat['CHANCE_1_IN'] = (1 / score_feat['P_SCALED']).round(-1).astype(int)
 
-# 3. score
-score_feat['SCORE'] = model_orig.predict(score_feat)
 
-# 4. real-world and conservative probabilities
-real_rate  = df['LABEL'].eq('lost_push').sum() / df['MOVED'].eq('Y').sum()
-train_rate = train_frame['Y'].mean()
-offset = np.log(real_rate / (1 - real_rate)) - np.log(train_rate / (1 - train_rate))
-lo = np.log(score_feat['SCORE'] / (1 - score_feat['SCORE']))
-score_feat['P_REAL'] = 1 / (1 + np.exp(-(lo + offset)))
-score_feat['P_SCALED'] = score_feat['P_REAL'] * (real_rate / score_feat['P_REAL'].mean())
+overall = score_feat['P_REAL'].mean()
+group_summary = (score_feat.groupby(['GROUP_RANK', 'CONFIG_GROUP'])
+                 .agg(**{'Meters': ('METERNO', 'count'),
+                         'High Risk Meters': ('RISK_TIER', lambda s: (s == 'High').sum()),
+                         'Expected Lost Push (like past migrations)': ('P_SCALED', 'sum'),
+                         'Expected Lost Push (model upper estimate)': ('P_REAL', 'sum'),
+                         'Risk vs Average': ('P_REAL', lambda s: s.mean() / overall)})
+                 .reset_index().sort_values('GROUP_RANK'))
+group_summary['% High Risk'] = (group_summary['High Risk Meters'] / group_summary['Meters'] * 100).round(1)
+group_summary = group_summary.round({'Expected Lost Push (like past migrations)': 0,
+                                     'Expected Lost Push (model upper estimate)': 0,
+                                     'Risk vs Average': 2})
+group_summary = group_summary.rename(columns={'GROUP_RANK': 'Group Rank', 'CONFIG_GROUP': 'Config Group'})
+print(group_summary)
 
-print(len(score_feat), '| blank scores:', score_feat['SCORE'].isna().sum(),
-      '| unknown cohort:', score_feat['COHORT_UNKNOWN'].sum())
+
+
+
+
+
+how_to_read = pd.DataFrame([
+    ('Group Rank', 'Order to reconfigure groups: 1 = riskiest on average'),
+    ('High Risk Meters', 'Meters in the riskiest 10% of all unmoved meters'),
+    ('Expected Lost Push (like past migrations)', 'Meters likely to lose their push schedule if this group fails at the same rate as past migrations (~0.3%)'),
+    ('Expected Lost Push (model upper estimate)', "Same, using the model's estimate. Treat as the high end"),
+    ('Risk vs Average', '1.00 = average unmoved meter; 1.20 = 20% riskier than average'),
+    ('RISK_TIER', 'High (top 10%), Medium (next 20%), Low (everything else)'),
+    ('RISK_VS_AVG', "This meter's risk compared with the average meter (2.0 = twice as likely)"),
+    ('CHANCE_1_IN', 'Conservative estimate written as odds, e.g. 1 in 150'),
+    ('What drives the score', 'Manufacturing batch (cohort), a recent power loss with no outage alert, and summer heat exposure'),
+], columns=['Column', 'What it means'])
+
+
+
+
+
+
+with pd.ExcelWriter(OUT_XLSX) as xw:
+    group_summary.to_excel(xw, sheet_name='group_summary', index=False)
+    (score_feat.sort_values(['GROUP_RANK', 'COHORT_RANK_IN_GROUP', 'METER_RANK_IN_GROUP_COHORT'])[out_cols]
+     .to_excel(xw, sheet_name='meters_by_group', index=False))
+    how_to_read.to_excel(xw, sheet_name='how_to_read', index=False)
+print('saved:', OUT_XLSX)
+
+
+
+
