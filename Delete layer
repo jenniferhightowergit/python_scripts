@@ -1,5 +1,1 @@
-python -c "import site, pathlib; p = pathlib.Path(site.getsitepackages()[-1]) / 'aoa_amsops.pth'; p.write_text(r'C:\Users\UMUE\Documents\aoa_amsops'); print('wrote', p)"
-
-python -c "import amslib; print(amslib.__file__)"
-
-
+conda env update -n AMS -f ..\src\environment.yaml
