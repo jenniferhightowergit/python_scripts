@@ -1,12 +1,200 @@
+"""
+label_categories.py
+
+Label work orders that are ALREADY in your local training data for one category
+(CONNECT, DISCONNECT, ...), one at a time, and save the labels to your LOCAL
+database (DB__URI in local.env, ../data/database/dev.db). The shared drive is never touched.
+
+For each candidate it shows the comments and instructions (search words marked
+with >> <<) and you type:
+    y = yes, this order IS the category      -> label 1
+    n = no, this order is NOT the category   -> label 0  (useful: teaches the model what it isn't)
+    s = skip / unsure                        -> no label saved
+    q = quit (everything answered so far is already saved)
+
+Only orders that have cleaned text are shown (training needs it), and orders that
+already have a label for this category are left out, so you can stop and rerun.
+
+Before the first label is written it copies the database to
+dev_backup_before_labels_<time>.db. Every label is also logged to
+labels_<CATEGORY>_<time>.csv (ids as text).
+
+Close any notebook connection to dev.db first (con.close() or restart the kernel):
+DuckDB can't write while another program has the file open.
+
+Run from the notebooks folder:
+    python label_categories.py CONNECT
+    python label_categories.py DISCONNECT --count 40
+    python label_categories.py CONNECT --dry-run      # just show how many candidates match
+"""
+
+import argparse
+import csv
+import os
+import re
+import shutil
+import sys
+import textwrap
+from datetime import datetime
+
 import duckdb
-con = duckdb.connect(r"..\data\database\dev.db", read_only=True)
-con.sql("select * from category").show()          # do connect/disconnect categories exist? exact codes?
-con.sql("""select t.wr_id, c.comments
-           from training_orders t join training_cleaned_text c using (wr_id, fa_id)
-           where lower(c.comments) like '%connect%' limit 50""").show()
+from dotenv import dotenv_values
+
+# Search rules per category, as regular expressions on lower-case text
+# (\b = start/end of a word). Edit these as you learn what works.
+#   CONNECT:    "connect" or "reconnect" as a word start, so "disconnect" does NOT match
+#   DISCONNECT: "disconnect", "disconn...", "disc", "disco"
+CATEGORY_REGEX = {
+    "CONNECT": r"\b(re)?connect",
+    "DISCONNECT": r"\bdisconn|\bdisc\b|\bdisco\b",
+}
+# Orders matching these are left out of the candidates for that category.
+CATEGORY_EXCLUDE_REGEX = {
+    "CONNECT": None,
+    "DISCONNECT": None,
+}
+
+ENV_FILE = "../data/config/local.env"
 
 
+def wrap(t, pattern):
+    t = re.sub(r"\s+", " ", str(t or "")).strip() or "(blank)"
+    t = re.sub(pattern, lambda m: f">>{m.group(0)}<<", t, flags=re.IGNORECASE)
+    return textwrap.fill(t, width=100, initial_indent="    ", subsequent_indent="    ")
 
-select o.* from training_orders o
-left join training_cleaned_text c on c.training_order_id = o.training_order_id
-where c.training_order_id is null;
+
+def label_columns_ok(con):
+    """training_order_category must accept an insert of just these three columns."""
+    cols = con.execute("""
+        select column_name, is_nullable, column_default
+        from information_schema.columns where table_name = 'training_order_category'
+    """).fetchall()
+    names = {c[0].lower() for c in cols}
+    need = {"training_order_id", "category_id", "manual_label"}
+    if not need <= names:
+        return False, f"training_order_category columns are {sorted(names)}"
+    blockers = [c[0] for c in cols
+                if c[0].lower() not in need and c[1] == "NO" and c[2] is None]
+    if blockers:
+        return False, f"columns that need a value we don't have: {blockers}"
+    return True, ""
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("category", help="category code, e.g. CONNECT or DISCONNECT")
+    p.add_argument("--count", type=int, default=40, help="how many candidates to show")
+    p.add_argument("--env", default=ENV_FILE)
+    p.add_argument("--db", default=None, help="database path (default: DB__URI from local.env)")
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--dry-run", action="store_true")
+    args = p.parse_args()
+
+    cat = args.category.upper()
+    if cat not in CATEGORY_REGEX:
+        sys.exit(f"No search rule for {cat}. Add it to CATEGORY_REGEX at the top of this file.")
+    pattern = CATEGORY_REGEX[cat]
+    exclude = CATEGORY_EXCLUDE_REGEX.get(cat)
+
+    db = args.db or (dotenv_values(args.env).get("DB__URI") if os.path.exists(args.env) else None)
+    if not db:
+        sys.exit("Couldn't find the database path. Pass --db or check DB__URI in local.env.")
+    db = os.path.abspath(db)
+    if db.startswith("\\\\") or db.startswith("//"):
+        sys.exit(f"{db} is on a network share. This script only writes to a local copy.")
+    if not os.path.exists(db):
+        sys.exit(f"Database not found: {db}")
+
+    try:
+        con = duckdb.connect(db, read_only=args.dry_run)
+    except duckdb.Error as e:
+        sys.exit(f"Couldn't open {db}: {str(e).splitlines()[0]}\n"
+                 "Close the notebook connection (con.close() or restart the kernel) and try again.")
+
+    row = con.execute("select category_id from category where upper(code) = ?", [cat]).fetchone()
+    if not row:
+        sys.exit(f"{cat} isn't in the category table.")
+    category_id = row[0]
+
+    ok, why = label_columns_ok(con)
+    if not ok and not args.dry_run:
+        sys.exit(f"Can't safely write labels: {why}. Send this message to Claude.")
+
+    rx_args = [pattern, pattern]
+    excl_sql = ""
+    if exclude:
+        excl_sql = ("and not (regexp_matches(lower(coalesce(o.comments,'')), ?) "
+                    "or regexp_matches(lower(coalesce(o.instructions,'')), ?))")
+        rx_args += [exclude, exclude]
+    seed = args.seed if args.seed is not None else datetime.now().microsecond % 1000
+    query = f"""
+        select o.training_order_id, cast(o.wr_id as varchar), cast(o.fa_id as varchar),
+               o.comments, o.instructions
+        from training_orders o
+        join training_cleaned_text c on c.training_order_id = o.training_order_id
+        where (regexp_matches(lower(coalesce(o.comments,'')), ?)
+               or regexp_matches(lower(coalesce(o.instructions,'')), ?))
+          {excl_sql}
+          and not exists (select 1 from training_order_category l
+                          where l.training_order_id = o.training_order_id
+                            and l.category_id = {int(category_id)})
+        order by hash(o.training_order_id + {seed})
+    """
+    candidates = con.execute(query, rx_args).fetchall()
+    labeled = con.execute("select manual_label, count(*) from training_order_category "
+                          "where category_id = ? group by 1 order by 1", [category_id]).fetchall()
+    print(f"{cat} (category_id {category_id}): {len(candidates)} unlabeled orders match; "
+          f"already labeled: {dict(labeled) or 'none'}")
+    if args.dry_run or not candidates:
+        return
+
+    candidates = candidates[: args.count]
+    stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
+    log_path = f"labels_{cat}_{stamp}.csv"
+    backed_up = False
+    counts = {1: 0, 0: 0, "skip": 0}
+
+    for i, (toid, wr, fa, comments, instructions) in enumerate(candidates, 1):
+        print("=" * 100)
+        print(f"{cat}  |  {i}/{len(candidates)}  |  yes {counts[1]}  no {counts[0]}  skip {counts['skip']}")
+        print(f"wr_id {wr}   fa_id {fa}   (training_order_id {toid})")
+        print("COMMENTS:")
+        print(wrap(comments, pattern))
+        print("INSTRUCTIONS:")
+        print(wrap(instructions, pattern))
+        ans = ""
+        while ans not in ("y", "n", "s", "q"):
+            ans = input(f"Is this {cat}?  [y]es=1 / [n]o=0 / [s]kip / [q]uit > ").strip().lower()
+        if ans == "q":
+            break
+        if ans == "s":
+            counts["skip"] += 1
+            continue
+
+        label = 1 if ans == "y" else 0
+        if not backed_up:
+            con.close()
+            stem, ext = os.path.splitext(db)
+            backup = f"{stem}_backup_before_labels_{stamp}{ext or '.db'}"
+            shutil.copy2(db, backup)
+            print(f"(Backed up the database to {backup})")
+            con = duckdb.connect(db)
+            backed_up = True
+        con.execute("insert into training_order_category (training_order_id, category_id, manual_label) "
+                    "values (?, ?, ?)", [toid, category_id, label])
+        counts[label] += 1
+        new = not os.path.exists(log_path)
+        with open(log_path, "a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f, quoting=csv.QUOTE_ALL)
+            if new:
+                w.writerow(["training_order_id", "wr_id", "fa_id", "category_code", "manual_label", "labeled_at"])
+            w.writerow([str(toid), wr, fa, cat, label, f"{datetime.now():%Y-%m-%d %H:%M:%S}"])
+
+    con.close()
+    print(f"\nDone. Saved {counts[1]} yes (1) and {counts[0]} no (0) labels for {cat}; skipped {counts['skip']}.")
+    if backed_up:
+        print(f"Log: {log_path}")
+
+
+if __name__ == "__main__":
+    main()
