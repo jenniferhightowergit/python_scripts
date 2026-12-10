@@ -1,352 +1,115 @@
 """
-fetch_category_samples.py
+top_up_samples.py
 
-Pull a varied sample of completed work orders (about 25 per category) from the ODS,
-let you review each one, and write the ones you keep to a CSV that Eric can load
-into training_orders.
+Add more reviewed work orders to a samples file you already made with
+fetch_category_samples.py, only for the categories that came up short.
 
-Categories: COTDIS (customer temporary disconnect), LOOSE_NEUTRAL, BLOWN_FUSE.
+It reuses everything from your fetch_category_samples.py (your patterns, exclusions,
+connection, and the keep/skip review), so keep both files in the same folder.
 
-How it works
-  1. For each category, run every LIKE pattern in CATEGORY_PATTERNS against comments
-     OR instructions, minus anything that matches CATEGORY_EXCLUDES.
-  2. Skip any order already in rejected_ids.csv (orders you skipped on earlier runs).
-  3. Review: show the candidates one at a time, mixing patterns, and you type
-        k = keep    s = skip (remembered in rejected_ids.csv)    q = done with this category
-     It stops a category once you have kept --per-category orders.
-  4. Write:
-        work_order_samples_<time>.csv   for Eric (clean, ids as text)
-        work_order_samples_<time>.xlsx  for you to look at in Excel (ids, dates and
-                                         text stored as text, so no 1.23E+13 or #NAME?)
+What it does:
+  1. Reads the existing CSV (ids as text) and counts each category.
+  2. For each category under the target (25 by default), pulls a fresh random pool,
+     leaving out every order already in the file (any category) and every order
+     in rejected_ids.csv.
+  3. Runs the same k / s / q review, but only until the shortfall is filled.
+  4. Saves a backup of the original CSV (..._before_topup.csv), then rewrites the
+     CSV and the .xlsx with the old rows plus the new ones.
 
-Setup:
-    pip install oracledb sqlalchemy keyring pandas openpyxl
-    (uses the ('ods_sqlalchemy', 'connection_string') keyring entry the notebooks use)
+Run (from the folder with both scripts and rejected_ids.csv):
+    python top_up_samples.py work_order_samples_20261210_091639.csv --start 2025-06-01 --end 2026-12-01
 
-Run:
-    python fetch_category_samples.py --start 2026-01-01 --end 2026-12-01
-    python fetch_category_samples.py --categories COTDIS           # just one category
-    python fetch_category_samples.py --no-review                   # old behavior, no prompts
-    python fetch_category_samples.py --dry-run                     # print SQL only
+Options:
+    --target 25          rows wanted per category
+    --per-pattern 40     candidates pulled per pattern (bigger pool than the first run)
+    --categories COTDIS  only top up these (default: every category in the file or patterns)
+    --seed N             change this to get a different shuffle of the pool
 """
 
 import argparse
-import csv
 import os
-import random
-import sys
-import textwrap
-from datetime import datetime
+import shutil
 
 import pandas as pd
 
-# ---------------------------------------------------------------------------
-# Patterns per category. All matching is on lower(text), so keep these lowercase.
-# '%' = any run of characters. Note '_' is also a LIKE wildcard (any ONE char).
-# ---------------------------------------------------------------------------
-CATEGORY_PATTERNS = {
-    "COTDIS": [
-        "%cotdis%",
-        "%temp disc%",
-        "%temporary disc%",
-        "%temp%disconn%",
-        "%cust%req%disc%",
-        "%disc%for%electrician%",
-        "%electrician%disc%",
-        "%disc%for%repair%",
-        "%pull%meter%for%",
-        "%meter%pulled%for%",
-        "%reconnect%after%repair%",
-        "%disc%for%panel%",
-    ],
-    "LOOSE_NEUTRAL": [
-        "%loose neutral%",
-        "%loose%neut%",
-        "%open neutral%",
-        "%bad neutral%",
-        "%lost neutral%",
-        "%burn%neutral%",
-        "%neutral%tight%",
-        "%tighten%neutral%",
-        "%repair%neutral%",
-        "%flicker%",
-        "%lights%dim%",
-        "%partial power%",
-        "%half power%",
-        "%voltage%imbalance%",
-        "%high%voltage%",
-    ],
-    "BLOWN_FUSE": [
-        "%blown fuse%",
-        "%blew%fuse%",
-        "%fuse%blown%",
-        "%fuse%out%",
-        "%replace%fuse%",
-        "%xfmr%fuse%",
-        "%transformer%fuse%",
-        "%tx%fuse%",
-        "%re-fuse%",
-        "%refused%",   # field slang for re-fusing, but also matches "customer refused": review these
-        "%fuse%",      # broad catch-all, runs last
-    ],
-}
-
-# ---------------------------------------------------------------------------
-# Exclusions per category: an order is dropped if comments OR instructions match
-# any of these. Use them for wording that mentions the category without meaning it.
-# ---------------------------------------------------------------------------
-CATEGORY_EXCLUDES = {
-    "COTDIS": [
-        "%possible cotdis%",
-        "%cotdis?%",
-        "%true tdis%",
-    ],
-    "LOOSE_NEUTRAL": [],
-    "BLOWN_FUSE": [
-        "%customer refused%",
-        "%cust refused%",
-    ],
-}
-
-REJECTED_FILE = "rejected_ids.csv"
-
-# Base query from the notebook, with:
-#   - wr_id / fa_id / dttm cast to text
-#   - comments / instructions never NULL (training_orders columns are NOT NULL)
-#   - one pattern applied to comments OR instructions, minus the exclusions
-#   - random order inside the window, then capped
-SQL_TEMPLATE = """
-select *
-from (
-    select
-        to_char(wr.f1_svc_task_id)                                  as wr_id,
-        to_char(fa_char.fa_id)                                      as fa_id,
-        to_char(wr.status_upd_dttm, 'YYYY-MM-DD HH24:MI:SS')        as wr_status_upd_dttm,
-        nvl(fa.instructions, ' ')                                   as instructions,
-        nvl(fa.descrlong, ' ')                                      as comments
-    -- WR
-    from cisadm.f1_svc_task wr
-    -- FA
-    left join cisadm.ci_fa_char fa_char on wr.f1_svc_task_id = fa_char.char_val_fk1
-    join cisadm.ci_fa fa on fa_char.fa_id = fa.fa_id
-    where wr.bus_obj_cd = 'CM-WorkRequestTask'
-      and trim(fa.disp_grp_cd) = 'ISMWM'
-      and fa.fa_status_flg = 'C'
-      and trim(wr.bo_status_cd) = 'COMPLETED'
-      and wr.status_upd_dttm >= to_date(:start_date, 'YYYY-MM-DD')
-      and wr.status_upd_dttm <  to_date(:end_date, 'YYYY-MM-DD')
-      and (lower(fa.descrlong) like :pat or lower(fa.instructions) like :pat)
-{exclude_sql}
-    order by dbms_random.value
-)
-where rownum <= :max_rows
-"""
-
-EXCLUDE_LINE = (
-    "      and not (lower(nvl(fa.descrlong, ' ')) like :{p} "
-    "or lower(nvl(fa.instructions, ' ')) like :{p})"
-)
-
-OUTPUT_COLUMNS = [
-    "wr_id",
-    "fa_id",
-    "wr_status_upd_dttm",
-    "comments",
-    "instructions",
-    "category_code",
-    "matched_pattern",
-]
-
-
-def build_sql(excludes):
-    lines = [EXCLUDE_LINE.format(p=f"ex{i}") for i in range(len(excludes))]
-    return SQL_TEMPLATE.format(exclude_sql="\n".join(lines))
-
-
-def connect():
-    """SQLAlchemy engine for the ODS, using the connection string saved in keyring
-    (same pattern as the team notebooks)."""
-    import keyring
-    from sqlalchemy import create_engine
-    from sqlalchemy.engine import make_url
-
-    conn_string = keyring.get_password("ods_sqlalchemy", "connection_string")
-    if not conn_string:
-        sys.exit("No keyring entry for ('ods_sqlalchemy', 'connection_string').")
-    url = make_url(conn_string).set(drivername="oracle+oracledb")
-    engine = create_engine(url)
-    return engine.connect()
-
-
-def fetch_pattern(conn, pattern, excludes, start_date, end_date, max_rows):
-    from sqlalchemy import text
-
-    params = {"pat": pattern, "start_date": start_date, "end_date": end_date, "max_rows": max_rows}
-    params.update({f"ex{i}": e for i, e in enumerate(excludes)})
-    df = pd.read_sql(text(build_sql(excludes)), conn, params=params, dtype=str)  # ids stay text
-    df.columns = [c.lower() for c in df.columns]
-    df["matched_pattern"] = pattern
-    return df
-
-
-def load_rejected(path):
-    if not os.path.exists(path):
-        return set()
-    df = pd.read_csv(path, dtype=str, keep_default_na=False)
-    return set(zip(df.wr_id, df.fa_id, df.category_code))
-
-
-def save_rejected(path, row, category):
-    new = not os.path.exists(path)
-    with open(path, "a", newline="", encoding="utf-8") as f:
-        w = csv.writer(f, quoting=csv.QUOTE_ALL)
-        if new:
-            w.writerow(["wr_id", "fa_id", "category_code", "rejected_at"])
-        w.writerow([row["wr_id"], row["fa_id"], category, f"{datetime.now():%Y-%m-%d %H:%M}"])
-
-
-def round_robin(hits, seed):
-    """All unique candidates, ordered by cycling through the patterns so no single
-    pattern dominates the front of the list."""
-    rng = random.Random(seed)
-    buckets = []
-    for df in hits:
-        recs = df.to_dict("records")
-        rng.shuffle(recs)
-        buckets.append(recs)
-
-    ordered, seen = [], set()
-    while any(buckets):
-        for b in buckets:
-            while b:
-                r = b.pop()
-                key = (r["wr_id"], r["fa_id"])
-                if key not in seen:
-                    seen.add(key)
-                    ordered.append(r)
-                    break
-    return ordered
-
-
-def show(r, n_kept, target, i, total, category):
-    wrap = lambda t: textwrap.fill(str(t).strip() or "(blank)", width=100,
-                                   initial_indent="    ", subsequent_indent="    ")
-    print("=" * 100)
-    print(f"{category}  |  kept {n_kept}/{target}  |  candidate {i}/{total}  |  pattern {r['matched_pattern']}")
-    print(f"wr_id {r['wr_id']}   fa_id {r['fa_id']}   {r['wr_status_upd_dttm']}")
-    print("COMMENTS:")
-    print(wrap(r["comments"]))
-    print("INSTRUCTIONS:")
-    print(wrap(r["instructions"]))
-
-
-def review(candidates, category, target, rejected_path):
-    kept = []
-    for i, r in enumerate(candidates, 1):
-        if len(kept) >= target:
-            break
-        show(r, len(kept), target, i, len(candidates), category)
-        while True:
-            ans = input("[k]eep / [s]kip / [q]uit category > ").strip().lower()
-            if ans in ("k", "s", "q"):
-                break
-        if ans == "k":
-            kept.append(r)
-        elif ans == "s":
-            save_rejected(rejected_path, r, category)
-        else:
-            break
-    return kept
-
-
-def write_review_xlsx(df, path):
-    """Excel copy for eyeballing. Every cell is stored as text, so Excel does not
-    turn ids into 1.23E+13, drop leading zeros, or read '=...'/'-...' as a formula
-    (#NAME?)."""
-    from openpyxl import Workbook
-    from openpyxl.styles import Alignment, Font
-
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "samples"
-    ws.append(list(df.columns))
-    for c in ws[1]:
-        c.font = Font(bold=True)
-    for row in df.itertuples(index=False):
-        ws.append([""] * len(df.columns))
-        r = ws.max_row
-        for j, v in enumerate(row, 1):
-            cell = ws.cell(row=r, column=j)
-            cell.value = str(v)
-            cell.data_type = "s"          # force text, never a formula
-            cell.number_format = "@"
-            cell.alignment = Alignment(wrap_text=True, vertical="top")
-    widths = {"wr_id": 20, "fa_id": 14, "wr_status_upd_dttm": 20, "comments": 70,
-              "instructions": 70, "category_code": 16, "matched_pattern": 22}
-    for j, col in enumerate(df.columns, 1):
-        ws.column_dimensions[ws.cell(row=1, column=j).column_letter].width = widths.get(col, 15)
-    ws.freeze_panes = "A2"
-    wb.save(path)
+import fetch_category_samples as f
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--start", default="2026-11-01", help="first day included, YYYY-MM-DD")
-    p.add_argument("--end", default="2026-12-01", help="first day EXCLUDED, YYYY-MM-DD (2026-12-01 keeps 11/30)")
-    p.add_argument("--per-category", type=int, default=25)
-    p.add_argument("--per-pattern", type=int, default=15, help="candidates pulled per pattern")
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--categories", nargs="+", default=list(CATEGORY_PATTERNS))
-    p.add_argument("--no-review", action="store_true", help="skip the keep/skip prompts")
-    p.add_argument("--rejected-file", default=REJECTED_FILE)
-    p.add_argument("--out", default=None, help="CSV path (default: work_order_samples_<timestamp>.csv)")
-    p.add_argument("--dry-run", action="store_true", help="print SQL and patterns, no DB connection")
+    p.add_argument("existing_csv")
+    p.add_argument("--start", default="2026-01-01", help="first day included, YYYY-MM-DD")
+    p.add_argument("--end", default="2026-12-01", help="first day EXCLUDED, YYYY-MM-DD")
+    p.add_argument("--target", type=int, default=25)
+    p.add_argument("--per-pattern", type=int, default=40)
+    p.add_argument("--seed", type=int, default=None, help="default: random each run")
+    p.add_argument("--categories", nargs="+", default=list(f.CATEGORY_PATTERNS))
+    p.add_argument("--rejected-file", default=f.REJECTED_FILE)
     args = p.parse_args()
 
-    if args.dry_run:
-        for cat in args.categories:
-            print(f"--- {cat}\npatterns: {CATEGORY_PATTERNS[cat]}")
-            print(build_sql(CATEGORY_EXCLUDES.get(cat, [])))
+    existing = pd.read_csv(args.existing_csv, dtype=str, keep_default_na=False)
+    for col in f.OUTPUT_COLUMNS:
+        if col not in existing.columns:
+            existing[col] = ""
+    existing = existing[f.OUTPUT_COLUMNS]
+
+    counts = existing["category_code"].value_counts().to_dict()
+    short = {c: args.target - counts.get(c, 0) for c in args.categories if counts.get(c, 0) < args.target}
+    print("Current counts:", {c: counts.get(c, 0) for c in args.categories})
+    if not short:
+        print(f"Every category already has {args.target}. Nothing to do.")
         return
+    print("Need:", short, "\n")
 
-    out = args.out or f"work_order_samples_{datetime.now():%Y%m%d_%H%M%S}.csv"
-    rejected = load_rejected(args.rejected_file)
-    all_rows = []
-    taken = set()  # (wr_id, fa_id) already kept for an earlier category
+    taken = set(zip(existing.wr_id, existing.fa_id))
+    rejected = f.load_rejected(args.rejected_file)
+    new_rows = []
 
-    with connect() as conn:
-        for cat in args.categories:
-            excludes = CATEGORY_EXCLUDES.get(cat, [])
+    with f.connect() as conn:
+        for cat, need in short.items():
+            excludes = f.CATEGORY_EXCLUDES.get(cat, [])
             hits = []
-            for pat in CATEGORY_PATTERNS[cat]:
-                df = fetch_pattern(conn, pat, excludes, args.start, args.end, args.per_pattern)
+            for pat in f.CATEGORY_PATTERNS[cat]:
+                df = f.fetch_pattern(conn, pat, excludes, args.start, args.end, args.per_pattern)
                 if not df.empty:
-                    df = df[[(w, f) not in taken and (w, f, cat) not in rejected
-                             for w, f in zip(df.wr_id, df.fa_id)]]
-                print(f"{cat:14s} {pat:28s} {len(df):4d} rows")
+                    df = df[[(w, fa) not in taken and (w, fa, cat) not in rejected
+                             for w, fa in zip(df.wr_id, df.fa_id)]]
+                print(f"{cat:14s} {pat:28s} {len(df):4d} new candidates")
                 hits.append(df)
 
-            candidates = round_robin(hits, args.seed)
-            if args.no_review:
-                chosen = candidates[: args.per_category]
-            else:
-                chosen = review(candidates, cat, args.per_category, args.rejected_file)
-            for r in chosen:
+            candidates = f.round_robin(hits, args.seed)
+            print(f"\n{cat}: {len(candidates)} new candidates, need {need}\n")
+            kept = f.review(candidates, cat, need, args.rejected_file)
+            for r in kept:
                 r["category_code"] = cat
                 taken.add((r["wr_id"], r["fa_id"]))
-            all_rows.extend(chosen)
-            flag = "" if len(chosen) >= args.per_category else "  <-- short: widen the dates, add patterns, or raise --per-pattern"
-            print(f"\n{cat}: kept {len(chosen)}{flag}\n")
+            new_rows.extend(kept)
+            flag = "" if len(kept) >= need else "  <-- still short: try a wider --start/--end or more patterns"
+            print(f"\n{cat}: added {len(kept)} of {need}{flag}\n")
 
-    result = pd.DataFrame(all_rows, columns=OUTPUT_COLUMNS).astype(str)
+    if not new_rows:
+        print("No rows added. The file was not changed.")
+        return
+
+    added = pd.DataFrame(new_rows, columns=f.OUTPUT_COLUMNS).astype(str)
     for c in ("comments", "instructions"):
-        result[c] = result[c].str.strip()   # NOT NULL placeholders back to ''
+        added[c] = added[c].str.strip()
 
-    result.to_csv(out, index=False, quoting=csv.QUOTE_ALL, encoding="utf-8")
-    xlsx = os.path.splitext(out)[0] + ".xlsx"
-    write_review_xlsx(result, xlsx)
-    print(f"Wrote {len(result)} rows to {out} (for Eric) and {xlsx} (to open in Excel)")
-    print("Read the CSV back with: pd.read_csv(path, dtype=str, keep_default_na=False)")
+    # Keep categories grouped, existing rows first within each category.
+    order = {c: i for i, c in enumerate(dict.fromkeys(list(existing.category_code) + list(added.category_code)))}
+    result = pd.concat([existing, added], ignore_index=True)
+    result = result.sort_values("category_code", key=lambda s: s.map(order), kind="stable")
+
+    base = os.path.splitext(args.existing_csv)[0]
+    backup = base + "_before_topup.csv"
+    if not os.path.exists(backup):
+        shutil.copyfile(args.existing_csv, backup)
+
+    result.to_csv(args.existing_csv, index=False, quoting=f.csv.QUOTE_ALL, encoding="utf-8")
+    f.write_review_xlsx(result, base + ".xlsx")
+    print(f"Added {len(added)} rows. {args.existing_csv} now has {len(result)} rows "
+          f"(backup: {backup}). The .xlsx was rewritten too.")
+    print("Counts:", result["category_code"].value_counts().to_dict())
 
 
 if __name__ == "__main__":
