@@ -1,1 +1,9 @@
-conda env update -n AMS -f ..\src\environment.yaml
+conda env create -n nlp -f ..\src\environment.yaml
+conda activate nlp
+
+
+python -c "import site, pathlib; p = pathlib.Path(site.getsitepackages()[-1]) / 'aoa_amsops.pth'; p.write_text(r'C:\Users\UMUE\Documents\aoa_amslib'); print('wrote', p)"
+
+
+
+pip install python-dotenv oracledb duckdb openpyxl
