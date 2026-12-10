@@ -1,3 +1,7 @@
-conda activate aoa_nlp
-pip install sqlalchemy==<ver> duckdb==<ver> duckdb-engine==<ver>
-python add_samples_to_training.py work_order_samples_20260101_20261210.xlsx --go
+import pandas as pd
+src = "work_order_samples_20260101_20261210.xlsx"
+df = pd.read_excel(src, dtype=str)            # keeps ids as text
+out = df[["wr_id", "fa_id", "category_code"]].copy()
+out["manual_label"] = 1
+out.to_excel("labels_for_eric_20261210.xlsx", index=False)
+print(out.groupby("category_code").size())
