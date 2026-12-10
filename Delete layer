@@ -1,7 +1,24 @@
-import pandas as pd
-src = "work_order_samples_20260101_20261210.xlsx"
-df = pd.read_excel(src, dtype=str)            # keeps ids as text
-out = df[["wr_id", "fa_id", "category_code"]].copy()
-out["manual_label"] = 1
-out.to_excel("labels_for_eric_20261210.xlsx", index=False)
-print(out.groupby("category_code").size())
+import duckdb, pandas as pd
+cats = ("LOOSE_NEUTRAL", "BLOWN_FUSE", "COTDIS")
+
+# your 0s (and any 1s) from the local database
+con = duckdb.connect(r"..\data\database\dev.db", read_only=True)
+db = con.sql(f"""
+  select cast(o.wr_id as varchar) wr_id, cast(o.fa_id as varchar) fa_id,
+         c.code category_code, l.manual_label, o.comments, o.instructions
+  from training_order_category l
+  join training_orders o on o.training_order_id = l.training_order_id
+  join category c on c.category_id = l.category_id
+  where c.code in {cats}
+""").df()
+con.close()
+
+# your 25 verified 1s per category from the samples file
+pos = pd.read_excel("work_order_samples_20260101_20261210.xlsx", dtype=str)
+pos = pos[["wr_id", "fa_id", "category_code", "comments", "instructions"]]
+pos["manual_label"] = 1
+
+out = pd.concat([pos, db]).drop_duplicates(["wr_id", "fa_id", "category_code"])
+out["manual_label"] = out["manual_label"].astype(int)
+out.to_excel("training_labels_jennifer_20261210.xlsx", index=False)
+print(out.groupby(["category_code", "manual_label"]).size())
