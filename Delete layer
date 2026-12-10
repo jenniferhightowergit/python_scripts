@@ -6,7 +6,8 @@ for labeling, and write them to a CSV that Eric can load into training_orders.
 
 Categories: COTDIS (customer temporary disconnect), LOOSE_NEUTRAL, BLOWN_FUSE.
 
-Works without DatabaseOperator: it connects straight to the ODS with python-oracledb.
+Works without DatabaseOperator: it connects to the ODS with SQLAlchemy (oracle+oracledb),
+using the connection string stored in keyring under ('ods_sqlalchemy', 'connection_string').
 Base query is the one from Nate/Eric's notebook (f1_svc_task -> ci_fa_char -> ci_fa,
 completed CM-WorkRequestTask / ISMWM), with the 'dog' filter swapped for several
 LIKE patterns per category, run against both comments (descrlong) and instructions.
@@ -20,8 +21,8 @@ wr_id and fa_id are cast to text in the SQL (TO_CHAR) and kept as str in pandas,
 so the big numbers never turn into 1.23E+15.
 
 Setup:
-    pip install oracledb pandas
-    set ODS_USER, ODS_PASSWORD, ODS_DSN   (DSN like host:port/service_name)
+    pip install oracledb sqlalchemy keyring pandas
+    (the keyring entry is the same one the team notebooks already use)
 
 Run:
     python fetch_category_samples.py                       # default window, 25 per category
@@ -134,37 +135,35 @@ OUTPUT_COLUMNS = [
 
 
 def connect():
-    import oracledb
+    """SQLAlchemy engine for the ODS, using the connection string saved in keyring
+    (same pattern as the team notebooks)."""
+    import keyring
+    from sqlalchemy import create_engine
+    from sqlalchemy.engine import make_url
 
-    # Return CLOB columns (descrlong / instructions may be CLOBs) as plain strings.
-    oracledb.defaults.fetch_lobs = False
-
-    missing = [v for v in ("ODS_USER", "ODS_PASSWORD", "ODS_DSN") if not os.getenv(v)]
-    if missing:
-        sys.exit(f"Set these environment variables first: {', '.join(missing)}")
-
-    # Thin mode needs Oracle DB 12.1+. If the ODS is older, uncomment the next line
-    # and point it at an Oracle Instant Client folder:
-    # oracledb.init_oracle_client(lib_dir=r"C:\oracle\instantclient_21_x")
-    return oracledb.connect(
-        user=os.environ["ODS_USER"],
-        password=os.environ["ODS_PASSWORD"],
-        dsn=os.environ["ODS_DSN"],
-    )
+    conn_string = keyring.get_password("ods_sqlalchemy", "connection_string")
+    if not conn_string:
+        sys.exit("No keyring entry for ('ods_sqlalchemy', 'connection_string').")
+    url = make_url(conn_string).set(drivername="oracle+oracledb")
+    engine = create_engine(url)
+    return engine.connect()
 
 
 def fetch_pattern(conn, pattern, start_date, end_date, max_rows):
-    with conn.cursor() as cur:
-        cur.execute(
-            SQL_TEMPLATE,
-            pat=pattern,
-            start_date=start_date,
-            end_date=end_date,
-            max_rows=max_rows,
-        )
-        cols = [d[0].lower() for d in cur.description]
-        rows = cur.fetchall()
-    df = pd.DataFrame(rows, columns=cols, dtype=str)
+    from sqlalchemy import text
+
+    df = pd.read_sql(
+        text(SQL_TEMPLATE),
+        conn,
+        params={
+            "pat": pattern,
+            "start_date": start_date,
+            "end_date": end_date,
+            "max_rows": max_rows,
+        },
+        dtype=str,  # keep wr_id / fa_id as text
+    )
+    df.columns = [c.lower() for c in df.columns]
     df["matched_pattern"] = pattern
     return df
 
