@@ -1,18 +1,144 @@
-import duckdb
-con = duckdb.connect(r"..\data\database\dev.db", read_only=True)
-con.sql("""
-select c.code,
-       count(*)                                        as total_orders,
-       count(l.training_order_id)                      as labeled,
-       count(*) - count(l.training_order_id)           as unlabeled,
-       sum(case when l.manual_label = 1 then 1 else 0 end) as yes_1,
-       sum(case when l.manual_label = 0 then 1 else 0 end) as no_0
-from category c
-cross join training_orders o
-left join training_order_category l
-       on l.training_order_id = o.training_order_id
-      and l.category_id = c.category_id
-where c.code in ('CONNECT', 'DISCONNECT')
-group by c.code
-""").show()
-con.close()   # close it so the labeling script can save again
+"""
+add_samples_to_training.py
+
+Adds the work orders from your reviewed samples file to the TRAINING tables of your
+LOCAL database, using the team's add_training_wr_ids(), one call per category.
+Nothing on the shared drive is touched.
+
+Step 1 (safe, changes nothing):
+    python add_samples_to_training.py work_order_samples_20260101_20261210.xlsx
+  - reads the file with every column as text and stops if any wr_id / fa_id looks
+    damaged (E+13, lost leading zeros)
+  - shows how many rows per category, and which are already in training_orders
+  - shows how add_training_wr_ids() is defined, so we can confirm the call
+
+Step 2 (writes to your local dev.db, after a backup):
+    python add_samples_to_training.py work_order_samples_20260101_20261210.xlsx --go
+
+Close any notebook connection to dev.db first. Run from the notebooks folder.
+"""
+
+import argparse
+import inspect
+import os
+import shutil
+import sys
+from datetime import datetime
+
+import pandas as pd
+from dotenv import dotenv_values, load_dotenv
+
+ENV_FILE = "../data/config/local.env"
+SRC = "../src"
+
+
+def read_samples(path):
+    if path.lower().endswith((".xlsx", ".xls")):
+        df = pd.read_excel(path, dtype=str, keep_default_na=False)
+    else:
+        df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    df.columns = [c.strip().lower() for c in df.columns]
+    for col in ("wr_id", "fa_id", "category_code"):
+        if col not in df.columns:
+            sys.exit(f"The file has no '{col}' column. Columns found: {list(df.columns)}")
+    for col in ("wr_id", "fa_id", "category_code"):
+        df[col] = df[col].str.strip().str.lstrip("'")
+    df = df[df.wr_id != ""]
+    bad = df[~(df.wr_id.str.fullmatch(r"\d{14}") & df.fa_id.str.fullmatch(r"\d{10}"))]
+    if len(bad):
+        print(bad[["wr_id", "fa_id", "category_code"]].head(10).to_string(index=False))
+        sys.exit(f"\n{len(bad)} rows have damaged ids (should be 14 and 10 digits). "
+                 "Run recover_ids.py on the CSV version first. Nothing was changed.")
+    return df
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("samples_file")
+    p.add_argument("--go", action="store_true", help="actually add them (after a backup)")
+    p.add_argument("--env", default=ENV_FILE)
+    args = p.parse_args()
+
+    df = read_samples(args.samples_file)
+    print(f"{len(df)} rows in {args.samples_file}:")
+    print(df.category_code.value_counts().to_string(), "\n")
+
+    if not os.path.exists(args.env):
+        sys.exit(f"Env file not found: {os.path.abspath(args.env)}")
+    db = os.path.abspath(dotenv_values(args.env).get("DB__URI") or "../data/database/dev.db")
+    if db.startswith("\\\\") or db.startswith("//"):
+        sys.exit(f"{db} is on a network share. Point DB__URI at your local copy.")
+
+    # What is already in training_orders?
+    import duckdb
+    con = duckdb.connect(db, read_only=True)
+    existing = set(con.execute("select cast(wr_id as varchar), cast(fa_id as varchar) from training_orders").fetchall())
+    cats = dict(con.execute("select upper(code), category_id from category").fetchall())
+    con.close()
+    df["already_in_training"] = [(w, f) in existing for w, f in zip(df.wr_id, df.fa_id)]
+    print("Already in training_orders (these will be skipped):")
+    print(df.groupby("category_code").already_in_training.sum().astype(int).to_string(), "\n")
+    missing_cats = sorted(set(df.category_code.str.upper()) - set(cats))
+    if missing_cats:
+        sys.exit(f"These categories aren't in the category table: {missing_cats}")
+
+    # Load the team's function the same way Erik's setup notebook does.
+    sys.path.insert(0, os.path.abspath(SRC))
+    load_dotenv(args.env, override=True)
+    from settings import get_settings
+    import actions
+    from pipelines.jobs.add_training_wr_ids import add_training_wr_ids
+
+    sig = inspect.signature(add_training_wr_ids)
+    print(f"add_training_wr_ids{sig}\n")
+
+    todo = df[~df.already_in_training]
+    if not args.go:
+        print(f"Check only: {len(todo)} rows would be added. Nothing was changed.")
+        print("If that looks right, run again with --go.")
+        return
+    if todo.empty:
+        print("Nothing to add.")
+        return
+
+    backup = f"{os.path.splitext(db)[0]}_backup_before_add_samples_{datetime.now():%Y%m%d_%H%M%S}.db"
+    shutil.copy2(db, backup)
+    print(f"Backed up the database to {backup}")
+
+    settings = get_settings()
+    tables = actions.init_tables(settings)
+    params = sig.parameters
+    for cat, grp in todo.groupby("category_code"):
+        wr_ids = sorted(set(grp.wr_id))          # strings, never numbers
+        kwargs = {}
+        if "category_code" in params:
+            kwargs["category_code"] = cat
+        if "manual_label" in params:
+            kwargs["manual_label"] = 1           # these were hand-checked as positives
+        first = list(params)[0]
+        if first == "tables":
+            add_training_wr_ids(tables, wr_ids, **kwargs)
+        else:
+            add_training_wr_ids(wr_ids, **kwargs)
+        print(f"{cat}: sent {len(wr_ids)} wr_ids")
+
+    # Check the result.
+    con = duckdb.connect(db, read_only=True)
+    for cat, grp in todo.groupby("category_code"):
+        ids = list(set(grp.wr_id))
+        q = ",".join("?" * len(ids))
+        n_orders, n_clean, n_label = con.execute(f"""
+            select count(distinct o.training_order_id),
+                   count(distinct c.training_order_id),
+                   count(distinct l.training_order_id)
+            from training_orders o
+            left join training_cleaned_text c on c.training_order_id = o.training_order_id
+            left join training_order_category l
+                   on l.training_order_id = o.training_order_id and l.category_id = ?
+            where cast(o.wr_id as varchar) in ({q})""", [cats[cat.upper()]] + ids).fetchone()
+        print(f"{cat}: {n_orders} training orders now, {n_clean} with cleaned text, {n_label} labeled for {cat}")
+    con.close()
+
+
+if __name__ == "__main__":
+    main()
