@@ -37,6 +37,7 @@ import argparse
 import csv
 import os
 import re
+import random
 import shutil
 import sys
 import textwrap
@@ -59,11 +60,39 @@ CATEGORY_EXCLUDE_REGEX = {
     "DISCONNECT": None,
 }
 
+# Copy-paste text that shows up on many orders and says nothing about what actually
+# happened (e.g. "...WHERE DISCONNECT LOCATION IS..."). It is removed before searching,
+# so it can't make an order match, and shown as [boilerplate removed].
+# Add more as you spot them: one regular expression per line, case is ignored,
+# ".*?" = "anything in between". Use --show-boilerplate to see the full text.
+BOILERPLATE = [
+    r"IF METER IS REMOVED OR PREMISE CUT AT A HIGHER LEVEL.*?DO NOT COMPLETE ORDER IF METER IS REMOVED OR CUT AT A HIGHER LEVEL\.?",
+    r"CURRENT MIDNIGHT READS ARE NOT BEING RECEIVED\.?",
+    r"(Updated|Added) By\s*/interface/\S+",
+    r"Please verify if hazardous condition has been repaired and the current status of the meter and service\.?",
+    r"Please contact Exception Mgmt for any questions\.?",
+]
+
 ENV_FILE = "../data/config/local.env"
+SHOW_BOILERPLATE = False
+
+
+def strip_boilerplate(t, mark=""):
+    t = re.sub(r"\s+", " ", str(t or "")).strip()
+    for b in BOILERPLATE:
+        t = re.sub(b, mark, t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def matches(text, pattern):
+    return bool(pattern) and re.search(pattern, strip_boilerplate(text).lower()) is not None
 
 
 def wrap(t, pattern):
-    t = re.sub(r"\s+", " ", str(t or "")).strip() or "(blank)"
+    if SHOW_BOILERPLATE:
+        t = re.sub(r"\s+", " ", str(t or "")).strip() or "(blank)"
+    else:
+        t = strip_boilerplate(t, " [boilerplate removed] ") or "(blank)"
     t = re.sub(pattern, lambda m: f">>{m.group(0)}<<", t, flags=re.IGNORECASE)
     return textwrap.fill(t, width=100, initial_indent="    ", subsequent_indent="    ")
 
@@ -162,10 +191,13 @@ def main():
     p.add_argument("--db", default=None, help="database path (default: DB__URI from local.env)")
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--show-boilerplate", action="store_true", help="show boilerplate text instead of hiding it")
     p.add_argument("--review", action="store_true",
                    help="go back over orders already labeled for this category and fix them")
     args = p.parse_args()
 
+    global SHOW_BOILERPLATE
+    SHOW_BOILERPLATE = args.show_boilerplate
     cat = args.category.upper()
     if cat not in CATEGORY_REGEX:
         sys.exit(f"No search rule for {cat}. Add it to CATEGORY_REGEX at the top of this file.")
@@ -200,27 +232,21 @@ def main():
         review_existing(con, db, cat, category_id, pattern)
         return
 
-    rx_args = [pattern, pattern]
-    excl_sql = ""
-    if exclude:
-        excl_sql = ("and not (regexp_matches(lower(coalesce(o.comments,'')), ?) "
-                    "or regexp_matches(lower(coalesce(o.instructions,'')), ?))")
-        rx_args += [exclude, exclude]
-    seed = args.seed if args.seed is not None else datetime.now().microsecond % 1000
-    query = f"""
+    seed = args.seed if args.seed is not None else datetime.now().microsecond
+    pool = con.execute(f"""
         select o.training_order_id, cast(o.wr_id as varchar), cast(o.fa_id as varchar),
                o.comments, o.instructions
         from training_orders o
         join training_cleaned_text c on c.training_order_id = o.training_order_id
-        where (regexp_matches(lower(coalesce(o.comments,'')), ?)
-               or regexp_matches(lower(coalesce(o.instructions,'')), ?))
-          {excl_sql}
-          and not exists (select 1 from training_order_category l
+        where not exists (select 1 from training_order_category l
                           where l.training_order_id = o.training_order_id
                             and l.category_id = {int(category_id)})
-        order by hash(o.training_order_id + {seed})
-    """
-    candidates = con.execute(query, rx_args).fetchall()
+    """).fetchall()
+    # Search the text with the boilerplate taken out.
+    candidates = [r for r in pool
+                  if (matches(r[3], pattern) or matches(r[4], pattern))
+                  and not (exclude and (matches(r[3], exclude) or matches(r[4], exclude)))]
+    random.Random(seed).shuffle(candidates)
     labeled = con.execute("select manual_label, count(*) from training_order_category "
                           "where category_id = ? group by 1 order by 1", [category_id]).fetchall()
     print(f"{cat} (category_id {category_id}): {len(candidates)} unlabeled orders match; "
