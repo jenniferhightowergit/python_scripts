@@ -1,16 +1,189 @@
-Hi Edmundo and Steve,
+"""
+test_connections.py
 
-I'd like to get the three of us on the same page about the LOST PUSH SCHEDULE report, so questions get answered faster and nothing gets lost going back and forth.
+Checks that the EDW and ODS logins in your local.env work. Runs "select 1 from dual"
+on each and prints OK or FAIL. Passwords are never printed.
 
-Here's how the data flows right now:
-• Steve's Excel file supplies the meter details (OP area, MSD group, meter tech, form, instrument rated).
-• I pull that file into Tableau and apply the display rules on top of it (for example, instrument-rated meters show N/A for OP area).
+Run from the notebooks folder:
+    python test_connections.py
+    python test_connections.py --env ../data/config/local.env     (the default)
+"""
 
-The Form 12S is a good example of where we've gotten crossed up. The N/A rule was keyed on a blank meter tech, which caught the 12S. It isn't instrument rated, though, so it should keep its OP area (MDL). I'm changing the rule to use the instrument-rated flag instead.
+import argparse
+import os
+import sys
 
-To keep this from happening again, could we do a quick 15-minute call to:
-1. Walk through how Steve builds the file (Steve, if you can share the query or logic, that would help a lot)
-2. Agree on the display rules (what shows N/A, and when we use OP area vs. MSD group)
-3. Use one shared thread with all three of us for report questions going forward
+from dotenv import dotenv_values
+import oracledb
 
-Let me know what time works, and I'll send an invite.
+FIELDS = ["HOST", "PORT", "SERVICE_NAME", "USER", "PASSWORD"]
+
+
+def test(name, cfg):
+    missing = [f for f in FIELDS if not cfg.get(f"{name}__{f}")]
+    if missing:
+        print(f"{name}: SKIP - missing in env file: {', '.join(name + '__' + m for m in missing)}")
+        return False
+    host, port = cfg[f"{name}__HOST"], int(cfg[f"{name}__PORT"])
+    service, user = cfg[f"{name}__SERVICE_NAME"], cfg[f"{name}__USER"]
+    print(f"{name}: connecting as {user} to {host}:{port}/{service} ...")
+    try:
+        dsn = oracledb.makedsn(host, port, service_name=service)
+        with oracledb.connect(user=user, password=cfg[f"{name}__PASSWORD"], dsn=dsn,
+                              tcp_connect_timeout=15) as conn:
+            with conn.cursor() as cur:
+                cur.execute("select 1 from dual")
+                cur.fetchone()
+        print(f"{name}: OK\n")
+        return True
+    except Exception as e:
+        msg = str(e).splitlines()[0]
+        print(f"{name}: FAIL - {msg}")
+        if "DPY-3010" in msg or "not supported" in msg:
+            print("   (Database is too old for thin mode. Ask the team how they enable thick mode/Instant Client.)")
+        elif "ORA-01017" in msg:
+            print("   (Wrong user name or password.)")
+        elif "DPY-6005" in msg or "timed out" in msg.lower():
+            print("   (Can't reach the server: check host/port, VPN, or the service name.)")
+        print()
+        return False
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--env", default="../data/config/local.env")
+    args = p.parse_args()
+    if not os.path.exists(args.env):
+        sys.exit(f"Env file not found: {os.path.abspath(args.env)}  (run this from the notebooks folder, or pass --env)")
+    cfg = dotenv_values(args.env)
+    print(f"Using {os.path.abspath(args.env)}\n")
+    results = {db: test(db, cfg) for db in ("EDW", "ODS")}
+    print("Summary:", ", ".join(f"{k} {'OK' if v else 'FAIL'}" for k, v in results.items()))
+
+
+if __name__ == "__main__":
+    main()
+
+
+"""
+copy_shared_db.py
+
+Copies the team's shared DuckDB database to your machine so you can label locally.
+It only READS the shared drive; it never writes there.
+
+  1. Finds the shared file (dev.db, or dev / dev.duckdb if the name differs).
+  2. If you already have a local copy, renames it to dev_backup_<time>.db first.
+  3. Copies the shared file to the DB__URI path in your local.env (../data/database/dev.db).
+  4. Opens the copy read-only and prints each table's row count, plus label counts
+     by category from training_order_category.
+
+Run from the notebooks folder (close anything that has the local dev.db open first):
+    python copy_shared_db.py
+Options:
+    --source "\\\\wvamsappprd0001\\AMS2\\...\\dev.db"   if the shared file is somewhere else
+    --env ../data/config/local.env
+    --check-only                                      just print counts for your local copy
+"""
+
+import argparse
+import os
+import shutil
+import sys
+from datetime import datetime
+
+import duckdb
+from dotenv import dotenv_values
+
+SHARED_DIR = r"\\wvamsappprd0001\AMS2\AMS_Automation\NLP_Work_Orders\data\database"
+
+
+def find_source(given):
+    if given:
+        return given if os.path.isfile(given) else None
+    for name in ("dev.db", "dev.duckdb", "dev"):
+        path = os.path.join(SHARED_DIR, name)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def summarize(path):
+    con = duckdb.connect(path, read_only=True)
+    try:
+        tables = [r[0] for r in con.execute(
+            "select table_name from information_schema.tables "
+            "where table_type = 'BASE TABLE' order by table_name").fetchall()]
+        print(f"\n{len(tables)} tables in {path}:")
+        for t in tables:
+            n = con.execute(f'select count(*) from "{t}"').fetchone()[0]
+            print(f"  {t:28s} {n:>10,}")
+
+        if "training_order_category" in tables:
+            print("\nLabels in training_order_category (category, label, count):")
+            try:
+                rows = con.execute("""
+                    select coalesce(cast(c.code as varchar), cast(t.category_id as varchar)) as category,
+                           t.manual_label, count(*)
+                    from training_order_category t
+                    left join category c on c.category_id = t.category_id
+                    group by 1, 2 order by 1, 2""").fetchall()
+            except duckdb.Error:
+                rows = con.execute("""
+                    select category_id, manual_label, count(*)
+                    from training_order_category group by 1, 2 order by 1, 2""").fetchall()
+            for cat, label, n in rows:
+                print(f"  {str(cat):28s} {label}  {n:>8,}")
+            if not rows:
+                print("  (no labels yet)")
+    finally:
+        con.close()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--source", default=None)
+    p.add_argument("--env", default="../data/config/local.env")
+    p.add_argument("--check-only", action="store_true")
+    args = p.parse_args()
+
+    if not os.path.exists(args.env):
+        sys.exit(f"Env file not found: {os.path.abspath(args.env)}  (run from the notebooks folder, or pass --env)")
+    dest = dotenv_values(args.env).get("DB__URI") or "../data/database/dev.db"
+    dest = os.path.abspath(dest)
+
+    if args.check_only:
+        summarize(dest)
+        return
+
+    src = find_source(args.source)
+    if not src:
+        sys.exit(f"Couldn't find the shared database in {SHARED_DIR}. Pass --source with the full path.")
+    if os.path.abspath(src).lower() == dest.lower():
+        sys.exit("Source and destination are the same file. Stopping so nothing on the share is touched.")
+
+    print(f"Shared copy: {src}  ({os.path.getsize(src) / 1e6:.1f} MB, "
+          f"modified {datetime.fromtimestamp(os.path.getmtime(src)):%Y-%m-%d %H:%M})")
+    if os.path.exists(src + ".wal"):
+        print("NOTE: a .wal file sits next to it, so someone may have it open and be writing. "
+              "The copy includes it, but if counts look off, ask the team and copy again later.")
+
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if os.path.exists(dest):
+        stem, ext = os.path.splitext(dest)
+        backup = f"{stem}_backup_{datetime.now():%Y%m%d_%H%M%S}{ext or '.db'}"
+        os.replace(dest, backup)
+        if os.path.exists(dest + ".wal"):
+            os.replace(dest + ".wal", backup + ".wal")
+        print(f"Your old local copy was saved as {backup}")
+
+    shutil.copy2(src, dest)
+    if os.path.exists(src + ".wal"):
+        shutil.copy2(src + ".wal", dest + ".wal")
+    print(f"Copied to {dest}")
+
+    summarize(dest)
+
+
+if __name__ == "__main__":
+    main()
+
