@@ -1,46 +1,249 @@
-Hi Edmundo,
+"""
+fetch_category_samples.py
 
-Attached is the risk ranking for the ES4e meters that still need to move to Oncor Commercial Configuration S4E Group B. It ranks every remaining meter by how likely it is to lose its push schedule during reconfiguration, so we can decide which groups and meters to schedule first.
+Pull a varied sample of completed work orders (about 25 per category) from the ODS
+for labeling, and write them to a CSV that Eric can load into training_orders.
 
-HOW TO USE THE REPORT
+Categories: COTDIS (customer temporary disconnect), LOOSE_NEUTRAL, BLOWN_FUSE.
 
-1. group_priority tab – which config group to schedule first. Groups are ordered by the share of their meters that are high risk:
-   • Config C – 5,810 meters, 1,106 high risk (19%)
-   • Commercial 2 – 123 meters, 13 high risk (10.6%)
-   • Config D – 17,972 meters, 1,676 high risk (9.3%), the largest number of high-risk meters overall
-   • Config G – 495 meters, 14 high risk (2.8%)
-   • Config E – 3,036 meters, 20 high risk (0.7%)
-   • Config A – 36 meters, 0 high risk
+Works without DatabaseOperator: it connects straight to the ODS with python-oracledb.
+Base query is the one from Nate/Eric's notebook (f1_svc_task -> ci_fa_char -> ci_fa,
+completed CM-WorkRequestTask / ISMWM), with the 'dog' filter swapped for several
+LIKE patterns per category, run against both comments (descrlong) and instructions.
 
-2. meter_schedule tab – which meters to schedule first within a group. Filter on a config group and the meters are already in suggested order: High first, then Medium, then Low. Each meter shows its risk tier, a plain-language reason (older manufacturing batch, a recent power loss that didn't send an outage alert, or a hot location), plus address, op area and meter tech for crew planning.
+Output columns (match training_orders):
+    wr_id, fa_id, wr_status_upd_dttm, comments, instructions
+plus helper columns for labeling:
+    category_code, matched_pattern
 
-3. how_to_read tab – short definitions of each column.
+wr_id and fa_id are cast to text in the SQL (TO_CHAR) and kept as str in pandas,
+so the big numbers never turn into 1.23E+15.
 
-Suggested approach: reconfigure the High tier in smaller batches and check those meters for midnight reads right after the change, since missing midnight reads is the first sign of a lost push schedule. Based on past migrations, we expect under 1% of meters to lose their push schedule, mostly from the High tier. Some Low-risk meters can still be affected, so the normal post-migration check should still cover everyone.
+Setup:
+    pip install oracledb pandas
+    set ODS_USER, ODS_PASSWORD, ODS_DSN   (DSN like host:port/service_name)
 
-HOW WE GOT TO 27,472 METERS
+Run:
+    python fetch_category_samples.py                       # default window, 25 per category
+    python fetch_category_samples.py --start 2026-06-01 --end 2026-12-01 --per-category 25
+    python fetch_category_samples.py --dry-run             # print the SQL only, no DB
+"""
 
-• Started with every ES4e meter in Command Center.
-• Removed meters already pulled from the field before the migration began (July 1).
-• Kept only meters that have not yet moved to S4E Group B.
-• Removed meters currently in Inventory status.
-• That leaves 27,472 meters: Config D 17,972, C 5,810, E 3,036, G 495, Commercial 2 123 and A 36.
+import argparse
+import csv
+import os
+import random
+import sys
+from datetime import datetime
 
-HOW WE VALIDATED THE RESULTS
+import pandas as pd
 
-• Confirmed the lost-push list: every meter on Erik's list had migrated to Group B, and each was cross-checked against our own detection rule (CRC 0000 on the reconfiguration command, intervals still arriving, no midnight reads).
-• Fair comparison: each lost-push meter was compared with three healthy meters that migrated the same week, so timing of the migration doesn't skew the results.
-• Tested on unseen meters: the model was checked on meters it wasn't built from. The top 20% of its ranking caught about half of the meters that actually lost their push schedule, roughly 2.5 times better than picking at random.
-• Results match the earlier research: the same three factors showed up independently – manufacturing batch (batches 1072, 1111, 1112, 1117 and 1125 are highest risk; 1151, 1161, 1184, 1195, 1204 and 1309 are lowest), a recent power loss with no outage alert (about 3 times the risk), and summer heat exposure. Hardware version and voltage were also tested and showed no effect.
-• No meters dropped: all 27,472 meters are ranked. The few without a location or batch on file were given average values and flagged so they can be reviewed.
+# ---------------------------------------------------------------------------
+# Patterns per category. All matching is on lower(text), so keep these lowercase.
+# '%' = any run of characters. Note '_' is also a LIKE wildcard (any ONE char).
+# Edit freely: more, narrower patterns = more variety in the sample.
+# ---------------------------------------------------------------------------
+CATEGORY_PATTERNS = {
+    "COTDIS": [
+        "%cotdis%",
+        "%temp disc%",
+        "%temporary disc%",
+        "%temp%disconn%",
+        "%cust%req%disc%",
+        "%disc%for%electrician%",
+        "%electrician%disc%",
+        "%disc%for%repair%",
+        "%pull%meter%for%",
+        "%meter%pulled%for%",
+        "%reconnect%after%repair%",
+        "%disc%for%panel%",
+    ],
+    "LOOSE_NEUTRAL": [
+        "%loose neutral%",
+        "%loose%neut%",
+        "%open neutral%",
+        "%bad neutral%",
+        "%lost neutral%",
+        "%burn%neutral%",
+        "%neutral%tight%",
+        "%tighten%neutral%",
+        "%repair%neutral%",
+        "%flicker%",
+        "%lights%dim%",
+        "%partial power%",
+        "%half power%",
+        "%voltage%imbalance%",
+        "%high%voltage%",
+    ],
+    "BLOWN_FUSE": [
+        "%blown fuse%",
+        "%blew%fuse%",
+        "%fuse%blown%",
+        "%fuse%out%",
+        "%replace%fuse%",
+        "%xfmr%fuse%",
+        "%transformer%fuse%",
+        "%tx%fuse%",
+        "%re-fuse%",
+        "%refused%",   # field slang for re-fusing, but also matches "customer refused": review these
+        "%fuse%",      # broad catch-all, runs last
+    ],
+}
 
-THINGS TO KEEP IN MIND
+# Base query from the notebook, with:
+#   - wr_id / fa_id / dttm cast to text
+#   - comments / instructions never NULL (training_orders columns are NOT NULL)
+#   - one pattern applied to comments OR instructions
+#   - random order inside the window, then capped, so we don't always get the
+#     same oldest rows
+SQL_TEMPLATE = """
+select *
+from (
+    select
+        to_char(wr.f1_svc_task_id)                                  as wr_id,
+        to_char(fa_char.fa_id)                                      as fa_id,
+        to_char(wr.status_upd_dttm, 'YYYY-MM-DD HH24:MI:SS')        as wr_status_upd_dttm,
+        nvl(fa.instructions, ' ')                                   as instructions,
+        nvl(fa.descrlong, ' ')                                      as comments
+    -- WR
+    from cisadm.f1_svc_task wr
+    -- FA
+    left join cisadm.ci_fa_char fa_char on wr.f1_svc_task_id = fa_char.char_val_fk1
+    join cisadm.ci_fa fa on fa_char.fa_id = fa.fa_id
+    where wr.bus_obj_cd = 'CM-WorkRequestTask'
+      and trim(fa.disp_grp_cd) = 'ISMWM'
+      and fa.fa_status_flg = 'C'
+      and trim(wr.bo_status_cd) = 'COMPLETED'
+      and wr.status_upd_dttm >= to_date(:start_date, 'YYYY-MM-DD')
+      and wr.status_upd_dttm <  to_date(:end_date, 'YYYY-MM-DD')
+      and (lower(fa.descrlong) like :pat or lower(fa.instructions) like :pat)
+    order by dbms_random.value
+)
+where rownum <= :max_rows
+"""
 
-• The ranking shows which meters are more likely to have problems, not which specific meters will fail.
-• Config A (36 meters) and Commercial 2 (123 meters) are small groups, so their results are less certain.
-• Heat is based on the nearest weather station, not the temperature inside the meter.
+OUTPUT_COLUMNS = [
+    "wr_id",
+    "fa_id",
+    "wr_status_upd_dttm",
+    "comments",
+    "instructions",
+    "category_code",
+    "matched_pattern",
+]
 
-Happy to walk through it or adjust the grouping (for example by op area or meter tech) if that would help with scheduling.
 
-Thanks,
-Jennifer
+def connect():
+    import oracledb
+
+    # Return CLOB columns (descrlong / instructions may be CLOBs) as plain strings.
+    oracledb.defaults.fetch_lobs = False
+
+    missing = [v for v in ("ODS_USER", "ODS_PASSWORD", "ODS_DSN") if not os.getenv(v)]
+    if missing:
+        sys.exit(f"Set these environment variables first: {', '.join(missing)}")
+
+    # Thin mode needs Oracle DB 12.1+. If the ODS is older, uncomment the next line
+    # and point it at an Oracle Instant Client folder:
+    # oracledb.init_oracle_client(lib_dir=r"C:\oracle\instantclient_21_x")
+    return oracledb.connect(
+        user=os.environ["ODS_USER"],
+        password=os.environ["ODS_PASSWORD"],
+        dsn=os.environ["ODS_DSN"],
+    )
+
+
+def fetch_pattern(conn, pattern, start_date, end_date, max_rows):
+    with conn.cursor() as cur:
+        cur.execute(
+            SQL_TEMPLATE,
+            pat=pattern,
+            start_date=start_date,
+            end_date=end_date,
+            max_rows=max_rows,
+        )
+        cols = [d[0].lower() for d in cur.description]
+        rows = cur.fetchall()
+    df = pd.DataFrame(rows, columns=cols, dtype=str)
+    df["matched_pattern"] = pattern
+    return df
+
+
+def pick_varied(hits, per_category, seed):
+    """Round robin across patterns so no single pattern fills the quota."""
+    rng = random.Random(seed)
+    buckets = []
+    for df in hits:
+        recs = df.to_dict("records")
+        rng.shuffle(recs)
+        buckets.append(recs)
+
+    chosen, seen = [], set()
+    while len(chosen) < per_category and any(buckets):
+        for b in buckets:
+            while b:
+                r = b.pop()
+                key = (r["wr_id"], r["fa_id"])
+                if key not in seen:
+                    seen.add(key)
+                    chosen.append(r)
+                    break
+            if len(chosen) >= per_category:
+                break
+    return chosen
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--start", default="2026-11-01", help="first day included, YYYY-MM-DD")
+    p.add_argument("--end", default="2026-12-01", help="first day EXCLUDED, YYYY-MM-DD (2026-12-01 keeps 11/30)")
+    p.add_argument("--per-category", type=int, default=25)
+    p.add_argument("--per-pattern", type=int, default=15, help="rows pulled per pattern before picking")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--categories", nargs="+", default=list(CATEGORY_PATTERNS))
+    p.add_argument("--out", default=None, help="CSV path (default: work_order_samples_<timestamp>.csv)")
+    p.add_argument("--dry-run", action="store_true", help="print SQL and patterns, no DB connection")
+    args = p.parse_args()
+
+    if args.dry_run:
+        print(SQL_TEMPLATE)
+        for cat in args.categories:
+            print(cat, CATEGORY_PATTERNS[cat])
+        return
+
+    out = args.out or f"work_order_samples_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    all_rows = []
+    taken = set()  # (wr_id, fa_id) already assigned to an earlier category
+
+    with connect() as conn:
+        for cat in args.categories:
+            hits = []
+            for pat in CATEGORY_PATTERNS[cat]:
+                df = fetch_pattern(conn, pat, args.start, args.end, args.per_pattern)
+                if not df.empty:
+                    df = df[[(w, f) not in taken for w, f in zip(df.wr_id, df.fa_id)]]
+                print(f"{cat:14s} {pat:28s} {len(df):4d} rows")
+                hits.append(df)
+
+            chosen = pick_varied(hits, args.per_category, args.seed)
+            for r in chosen:
+                r["category_code"] = cat
+                taken.add((r["wr_id"], r["fa_id"]))
+            all_rows.extend(chosen)
+            flag = "" if len(chosen) >= args.per_category else "  <-- short, widen the dates or add patterns"
+            print(f"{cat}: picked {len(chosen)}{flag}\n")
+
+    result = pd.DataFrame(all_rows, columns=OUTPUT_COLUMNS).astype(str)
+    # Put the NOT NULL placeholders back to empty strings.
+    for c in ("comments", "instructions"):
+        result[c] = result[c].str.strip()
+
+    # QUOTE_ALL: comments contain commas and line breaks; quoting every field also
+    # makes it obvious the ids are text.
+    result.to_csv(out, index=False, quoting=csv.QUOTE_ALL, encoding="utf-8")
+    print(f"Wrote {len(result)} rows to {out}")
+    print("To read it back without losing the ids: pd.read_csv(path, dtype=str, keep_default_na=False)")
+
+
+if __name__ == "__main__":
+    main()
