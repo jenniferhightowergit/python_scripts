@@ -1,115 +1,172 @@
 """
-top_up_samples.py
+recover_ids.py
 
-Add more reviewed work orders to a samples file you already made with
-fetch_category_samples.py, only for the categories that came up short.
+Fix a samples CSV whose wr_id / fa_id were damaged by Excel (5.45691E+13, lost
+leading zeros), without redoing the review. Your reviewed rows are kept; only the
+ids (and wr_status_upd_dttm) are filled back in from the ODS.
 
-It reuses everything from your fetch_category_samples.py (your patterns, exclusions,
-connection, and the keep/skip review), so keep both files in the same folder.
+How: Excel keeps about 6 significant digits, so '5.45691E+13' means the real wr_id
+is somewhere between 54569050000000 and 54569149999999. For each damaged row the
+script asks the ODS for completed ISMWM work orders in that id range, then picks
+the one whose comments and instructions match the row's text.
 
-What it does:
-  1. Reads the existing CSV (ids as text) and counts each category.
-  2. For each category under the target (25 by default), pulls a fresh random pool,
-     leaving out every order already in the file (any category) and every order
-     in rejected_ids.csv.
-  3. Runs the same k / s / q review, but only until the shortfall is filled.
-  4. Saves a backup of the original CSV (..._before_topup.csv), then rewrites the
-     CSV and the .xlsx with the old rows plus the new ones.
+Rows whose ids are still all digits are looked up the same way (exact id), so
+every row also gets its original date and text back (Excel turns text that starts
+with = or - into #NAME? when it saves).
 
-Run (from the folder with both scripts and rejected_ids.csv):
-    python top_up_samples.py work_order_samples_20261210_091639.csv --start 2025-06-01 --end 2026-12-01
+Run (same folder as fetch_category_samples.py):
+    python recover_ids.py work_order_samples_20261210_091639.csv
 
-Options:
-    --target 25          rows wanted per category
-    --per-pattern 40     candidates pulled per pattern (bigger pool than the first run)
-    --categories COTDIS  only top up these (default: every category in the file or patterns)
-    --seed N             change this to get a different shuffle of the pool
+Writes (the damaged file is NOT changed):
+    work_order_samples_20261210_091639_recovered.csv    for Eric
+    work_order_samples_20261210_091639_recovered.xlsx   to look at in Excel
+    work_order_samples_20261210_091639_unresolved.csv   only if some rows could not be matched
 """
 
 import argparse
+import csv
 import os
-import shutil
+import re
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
 import pandas as pd
 
 import fetch_category_samples as f
 
+LOOKUP_SQL = """
+select
+    to_char(wr.f1_svc_task_id)                                  as wr_id,
+    to_char(fa_char.fa_id)                                      as fa_id,
+    to_char(wr.status_upd_dttm, 'YYYY-MM-DD HH24:MI:SS')        as wr_status_upd_dttm,
+    nvl(fa.instructions, ' ')                                   as instructions,
+    nvl(fa.descrlong, ' ')                                      as comments
+from cisadm.f1_svc_task wr
+left join cisadm.ci_fa_char fa_char on wr.f1_svc_task_id = fa_char.char_val_fk1
+join cisadm.ci_fa fa on fa_char.fa_id = fa.fa_id
+where wr.bus_obj_cd = 'CM-WorkRequestTask'
+  and trim(fa.disp_grp_cd) = 'ISMWM'
+  and fa.fa_status_flg = 'C'
+  and trim(wr.bo_status_cd) = 'COMPLETED'
+  and wr.f1_svc_task_id between :lo and :hi
+"""
+
+SCI = re.compile(r"^\s*'?\s*([0-9]+(?:\.([0-9]+))?)[eE]\+?([0-9]+)\s*$")
+
+
+def clean(v):
+    return str(v).strip().lstrip("'").strip()
+
+
+def is_digits(v):
+    return clean(v).isdigit()
+
+
+def sci_range(v, width):
+    """'5.45691E+13' -> ('54569050000000', '54569149999999'), zero padded to width."""
+    m = SCI.match(str(v))
+    if not m:
+        return None
+    mant, frac, exp = m.group(1), m.group(2) or "", int(m.group(3))
+    value = Decimal(f"{mant}E{exp}")
+    unit = Decimal(10) ** (exp - len(frac))
+    lo = (value - unit / 2).to_integral_value(ROUND_CEILING)
+    hi = (value + unit / 2).to_integral_value(ROUND_FLOOR)
+    if hi == value + unit / 2:
+        hi -= 1
+    return str(int(lo)).zfill(width), str(int(hi)).zfill(width)
+
+
+def norm(t):
+    return re.sub(r"\s+", " ", str(t)).strip().lower()
+
+
+def text_score(row, cand):
+    """2 = comments and instructions both match, 1 = one of them, 0 = neither.
+    Compares the first 150 characters after squashing spaces."""
+    s = 0
+    for col in ("comments", "instructions"):
+        a, b = norm(row[col])[:150], norm(cand[col])[:150]
+        if a and b and (a == b or a.startswith(b) or b.startswith(a)):
+            s += 1
+        elif not a and not b:
+            s += 1
+    return s
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("existing_csv")
-    p.add_argument("--start", default="2026-01-01", help="first day included, YYYY-MM-DD")
-    p.add_argument("--end", default="2026-12-01", help="first day EXCLUDED, YYYY-MM-DD")
-    p.add_argument("--target", type=int, default=25)
-    p.add_argument("--per-pattern", type=int, default=40)
-    p.add_argument("--seed", type=int, default=None, help="default: random each run")
-    p.add_argument("--categories", nargs="+", default=list(f.CATEGORY_PATTERNS))
-    p.add_argument("--rejected-file", default=f.REJECTED_FILE)
+    p.add_argument("damaged_csv")
+    p.add_argument("--wr-width", type=int, default=14, help="digits in a full wr_id")
+    p.add_argument("--fa-width", type=int, default=10, help="digits in a full fa_id")
     args = p.parse_args()
 
-    existing = pd.read_csv(args.existing_csv, dtype=str, keep_default_na=False)
+    df = pd.read_csv(args.damaged_csv, dtype=str, keep_default_na=False)
     for col in f.OUTPUT_COLUMNS:
-        if col not in existing.columns:
-            existing[col] = ""
-    existing = existing[f.OUTPUT_COLUMNS]
+        if col not in df.columns:
+            df[col] = ""
+    df = df[f.OUTPUT_COLUMNS].copy()
 
-    counts = existing["category_code"].value_counts().to_dict()
-    short = {c: args.target - counts.get(c, 0) for c in args.categories if counts.get(c, 0) < args.target}
-    print("Current counts:", {c: counts.get(c, 0) for c in args.categories})
-    if not short:
-        print(f"Every category already has {args.target}. Nothing to do.")
-        return
-    print("Need:", short, "\n")
-
-    taken = set(zip(existing.wr_id, existing.fa_id))
-    rejected = f.load_rejected(args.rejected_file)
-    new_rows = []
+    fixed, unresolved = [], []
+    from sqlalchemy import text
 
     with f.connect() as conn:
-        for cat, need in short.items():
-            excludes = f.CATEGORY_EXCLUDES.get(cat, [])
-            hits = []
-            for pat in f.CATEGORY_PATTERNS[cat]:
-                df = f.fetch_pattern(conn, pat, excludes, args.start, args.end, args.per_pattern)
-                if not df.empty:
-                    df = df[[(w, fa) not in taken and (w, fa, cat) not in rejected
-                             for w, fa in zip(df.wr_id, df.fa_id)]]
-                print(f"{cat:14s} {pat:28s} {len(df):4d} new candidates")
-                hits.append(df)
+        for i, row in df.iterrows():
+            row = row.to_dict()
+            wr, fa = clean(row["wr_id"]), clean(row["fa_id"])
 
-            candidates = f.round_robin(hits, args.seed)
-            print(f"\n{cat}: {len(candidates)} new candidates, need {need}\n")
-            kept = f.review(candidates, cat, need, args.rejected_file)
-            for r in kept:
-                r["category_code"] = cat
-                taken.add((r["wr_id"], r["fa_id"]))
-            new_rows.extend(kept)
-            flag = "" if len(kept) >= need else "  <-- still short: try a wider --start/--end or more patterns"
-            print(f"\n{cat}: added {len(kept)} of {need}{flag}\n")
+            if is_digits(wr):
+                lo = hi = wr.zfill(args.wr_width)
+            else:
+                rng = sci_range(wr, args.wr_width)
+                if not rng:
+                    unresolved.append({**row, "reason": f"can't read wr_id {wr!r}"})
+                    continue
+                lo, hi = rng
 
-    if not new_rows:
-        print("No rows added. The file was not changed.")
-        return
+            cands = pd.read_sql(text(LOOKUP_SQL), conn, params={"lo": lo, "hi": hi}, dtype=str)
+            cands.columns = [c.lower() for c in cands.columns]
+            if is_digits(fa):
+                cands = cands[cands.fa_id.str.zfill(args.fa_width) == fa.zfill(args.fa_width)]
+            else:
+                fr = sci_range(fa, args.fa_width)
+                if fr:
+                    z = cands.fa_id.str.zfill(args.fa_width)
+                    cands = cands[(z >= fr[0]) & (z <= fr[1])]
 
-    added = pd.DataFrame(new_rows, columns=f.OUTPUT_COLUMNS).astype(str)
-    for c in ("comments", "instructions"):
-        added[c] = added[c].str.strip()
+            scored = [(text_score(row, c), c) for c in cands.to_dict("records")]
+            best = max((s for s, _ in scored), default=0)
+            top = [c for s, c in scored if s == best and s > 0]
 
-    # Keep categories grouped, existing rows first within each category.
-    order = {c: i for i, c in enumerate(dict.fromkeys(list(existing.category_code) + list(added.category_code)))}
-    result = pd.concat([existing, added], ignore_index=True)
-    result = result.sort_values("category_code", key=lambda s: s.map(order), kind="stable")
+            if len(top) > 1:
+                # Several FAs on one WR with the same text: prefer the closest fa_id.
+                exact = [c for c in top if c["fa_id"].zfill(args.fa_width) == fa.zfill(args.fa_width)]
+                top = exact or top
+            if len(top) == 1:
+                c = top[0]
+                row.update(wr_id=c["wr_id"].zfill(args.wr_width),
+                           fa_id=c["fa_id"].zfill(args.fa_width),
+                           wr_status_upd_dttm=c["wr_status_upd_dttm"],
+                           # Excel may also have turned text starting with = or - into #NAME?
+                           comments=c["comments"].strip(),
+                           instructions=c["instructions"].strip())
+                fixed.append(row)
+                print(f"row {i + 2}: {wr} -> {row['wr_id']} / {row['fa_id']}")
+            else:
+                reason = "no match in ODS" if not top else f"{len(top)} equally good matches"
+                unresolved.append({**row, "reason": reason, "candidates": "; ".join(
+                    f"{c['wr_id']}/{c['fa_id']}" for c in top[:5])})
+                print(f"row {i + 2}: {wr} -> NOT RESOLVED ({reason})")
 
-    base = os.path.splitext(args.existing_csv)[0]
-    backup = base + "_before_topup.csv"
-    if not os.path.exists(backup):
-        shutil.copyfile(args.existing_csv, backup)
-
-    result.to_csv(args.existing_csv, index=False, quoting=f.csv.QUOTE_ALL, encoding="utf-8")
-    f.write_review_xlsx(result, base + ".xlsx")
-    print(f"Added {len(added)} rows. {args.existing_csv} now has {len(result)} rows "
-          f"(backup: {backup}). The .xlsx was rewritten too.")
-    print("Counts:", result["category_code"].value_counts().to_dict())
+    base = os.path.splitext(args.damaged_csv)[0]
+    out = pd.DataFrame(fixed, columns=f.OUTPUT_COLUMNS).astype(str)
+    out.to_csv(base + "_recovered.csv", index=False, quoting=csv.QUOTE_ALL, encoding="utf-8")
+    f.write_review_xlsx(out, base + "_recovered.xlsx")
+    print(f"\n{len(out)} of {len(df)} rows recovered -> {base}_recovered.csv / .xlsx")
+    print("Counts:", out["category_code"].value_counts().to_dict())
+    if unresolved:
+        pd.DataFrame(unresolved).to_csv(base + "_unresolved.csv", index=False, quoting=csv.QUOTE_ALL)
+        print(f"{len(unresolved)} rows need a look: {base}_unresolved.csv "
+              "(top_up_samples.py can replace them if you just drop them)")
 
 
 if __name__ == "__main__":
