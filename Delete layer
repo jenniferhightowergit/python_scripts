@@ -1,17 +1,131 @@
-snapshot = score_feat[['METERNO', 'CONFIG_GROUP', 'RISK_TIER', 'SCORE', 'GROUP_RANK']].copy()
-snapshot['SNAPSHOT_DATE'] = pd.Timestamp.today().normalize()
-snapshot.to_parquet(r'C:\Users\UMUE\Documents\ES4E LOST PUSH SCHEDULE\risk_snapshot.parquet', index=False)
+# build_df(): labels every ES4e meter (lost_push, crc0000_midnight_ok, crc0000_no_data,
+# healthy, groupb_no_reconfig_found, not_yet_moved). Paste into one notebook cell.
+# Needs edw_alchemy_engine (your existing Oracle connection) already defined.
+import numpy as np
+import pandas as pd
+from sqlalchemy import text
 
+MIGRATION_START = '2026-07-01'
 
-snapshot = pd.read_parquet(r'C:\Users\UMUE\Documents\ES4E LOST PUSH SCHEDULE\risk_snapshot.parquet')
+RUN1_SQL = f"""
+with mtr as (
+  select /*+ materialize */ distinct
+         m.meterno, m.meterid,
+         trim(upper(g.name)) as config_group,
+         sc.name status,
+         ep.laststatuschanged, ep.lastpacketreceived, ep.lastbillableread
+  from centralservices.vw_meters m
+  join centralservices.endpoints ep on m.meterid = ep.meterid
+  left join centralservices.groups g on ep.configurationgroupid = g.groupid
+  join centralservices.vw_endpointmodels epm on ep.hwmodelid = epm.endpointmodelid
+  join centralservices.vw_statuscodes sc on ep.statuscodeid = sc.statuscodeid
+  where upper(epm.name) like '%S4E%'
+),
+reconfig as (
+  select /*+ materialize */
+         m.meterno,
+         count(*) n_reconfig,
+         sum(case when cr.response like '%0000%' then 1 else 0 end) n_crc0000,
+         min(cl.issued) first_reconfig,
+         min(case when cr.response like '%0000%' then cl.issued end) first_crc0000
+  from mtr m
+  join centralservices.vw_endpoints e on e.meterid = m.meterid
+  join centralservices.vw_commandlog cl on cl.endpointid = e.endpointid
+  left join centralservices.vw_commandresponse cr on cr.commandlogid = cl.commandlogid
+  where cl.commandtypeid = 183
+    and cl.issued >= date '{MIGRATION_START}'
+  group by m.meterno
+)
+select mtr.meterno, mtr.config_group, mtr.status,
+       mtr.laststatuschanged, mtr.lastpacketreceived, mtr.lastbillableread,
+       case when mtr.config_group like '%S4E GROUP B%' then 'Y' else 'N' end moved,
+       case when r.meterno is not null then 'Y' else 'N' end had_reconfig,
+       r.n_reconfig, r.n_crc0000, r.first_reconfig, r.first_crc0000
+from mtr
+left join reconfig r on r.meterno = mtr.meterno
+"""
+
+RUN2_SQL = f"""
+with mid as (
+  select p.meterno,
+         count(distinct trunc(d.datetime)) midnight_days_after,
+         max(d.datetime) last_midnight
+  from ORA$PTT_CRC p
+  join centralservices.vw_mr_dly_readsextract d
+    on d.meter = p.meterno
+   and d.datetime > p.first_crc0000
+   and d.datetime >= date '{MIGRATION_START}'
+  group by p.meterno
+),
+ints as (
+  select p.meterno,
+         count(distinct trunc(i.intervalstartdate)) interval_days_after,
+         max(i.intervalstartdate) last_interval
+  from ORA$PTT_CRC p
+  join centralservices.amsmeters_vw am on am.meterno = p.meterno
+  join centralservices.vw_intervaldata i
+    on i.endpointid = am.endpointid
+   and i.intervalstartdate > p.first_crc0000
+   and i.intervalstartdate >= date '{MIGRATION_START}'
+  group by p.meterno
+)
+select p.meterno,
+       nvl(i.interval_days_after, 0) interval_days_after, i.last_interval,
+       nvl(md.midnight_days_after, 0) midnight_days_after, md.last_midnight
+from ORA$PTT_CRC p
+left join mid md on md.meterno = p.meterno
+left join ints i on i.meterno = p.meterno
+"""
+
+def build_df():
+    # run1: every S4E meter with config group, status, 183 / CRC counts
+    with edw_alchemy_engine.connect() as conn:
+        run1 = pd.read_sql(text(RUN1_SQL), conn)
+    run1.columns = run1.columns.str.upper()
+    for c in ['LASTSTATUSCHANGED', 'FIRST_RECONFIG', 'FIRST_CRC0000']:
+        run1[c] = pd.to_datetime(run1[c], errors='coerce')
+
+    # analysis: drop meters already removed before the migration started
+    dead_before = (run1['STATUS'].str.upper().eq('INVENTORY')
+                   & (run1['LASTSTATUSCHANGED'] < pd.Timestamp(MIGRATION_START)))
+    analysis = run1[~dead_before].copy()
+    print('run1:', len(run1), '-> analysis:', len(analysis))
+
+    # run2: intervals and midnight reads after the first CRC 0000
+    crc = (analysis.loc[analysis['N_CRC0000'].fillna(0) > 0, ['METERNO', 'FIRST_CRC0000']]
+           .dropna().drop_duplicates('METERNO')
+           .rename(columns={'METERNO': 'meterno', 'FIRST_CRC0000': 'first_crc0000'}))
+    with edw_alchemy_engine.connect() as conn:
+        try:
+            conn.execute(text("drop table ORA$PTT_CRC"))
+        except Exception:
+            pass
+        conn.execute(text("""
+            create private temporary table ORA$PTT_CRC (
+                meterno varchar2(20), first_crc0000 date
+            ) on commit preserve definition"""))
+        conn.execute(text("insert into ORA$PTT_CRC (meterno, first_crc0000) "
+                          "values (:meterno, :first_crc0000)"), crc.to_dict('records'))
+        run2 = pd.read_sql(text(RUN2_SQL), conn)
+    run2.columns = run2.columns.str.upper()
+    print('CRC 0000 meters:', len(crc))
+
+    # df: labels
+    d = analysis.merge(run2, on='METERNO', how='left')
+    d[['INTERVAL_DAYS_AFTER', 'MIDNIGHT_DAYS_AFTER']] = d[['INTERVAL_DAYS_AFTER', 'MIDNIGHT_DAYS_AFTER']].fillna(0)
+    crc_f = d['N_CRC0000'].fillna(0) > 0
+    moved = d['MOVED'].eq('Y')
+    had = d['HAD_RECONFIG'].eq('Y')
+    d['LABEL'] = np.select(
+        [crc_f & (d['INTERVAL_DAYS_AFTER'] > 0) & (d['MIDNIGHT_DAYS_AFTER'] == 0),
+         crc_f & (d['MIDNIGHT_DAYS_AFTER'] > 0),
+         crc_f,
+         moved & had,
+         moved],
+        ['lost_push', 'crc0000_midnight_ok', 'crc0000_no_data', 'healthy', 'groupb_no_reconfig_found'],
+        default='not_yet_moved')
+    print(d['LABEL'].value_counts())
+    return d
+
 df = build_df()
-
-track = snapshot.merge(df[['METERNO', 'LABEL', 'FIRST_RECONFIG']].drop_duplicates('METERNO'),
-                       on='METERNO', how='left')
-track['LABEL'] = track['LABEL'].fillna('not_found')
-track['CHECK_DATE'] = pd.Timestamp.today().normalize()
-
-print(pd.crosstab(track['RISK_TIER'], track['LABEL'], margins=True))
-track.to_parquet(r'C:\Users\UMUE\Documents\ES4E LOST PUSH SCHEDULE\risk_tracking.parquet', index=False)
-
-
+df.to_parquet('df_labeled.parquet', index=False)   # reload later with pd.read_parquet instead of re-querying
