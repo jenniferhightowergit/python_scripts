@@ -1,7 +1,17 @@
-wide = (out.pivot_table(index=["wr_id", "fa_id"], columns="category_code",
-                        values="manual_label", aggfunc="max")
-           .reset_index())
-text = out.drop_duplicates(["wr_id", "fa_id"])[["wr_id", "fa_id", "comments", "instructions"]]
-wide = text.merge(wide, on=["wr_id", "fa_id"])
-wide.to_excel("training_labels_jennifer_wide_20261210.xlsx", index=False)
-print(wide[list(cats)].count())
+snapshot = score_feat[['METERNO', 'CONFIG_GROUP', 'RISK_TIER', 'SCORE', 'GROUP_RANK']].copy()
+snapshot['SNAPSHOT_DATE'] = pd.Timestamp.today().normalize()
+snapshot.to_parquet(r'C:\Users\UMUE\Documents\ES4E LOST PUSH SCHEDULE\risk_snapshot.parquet', index=False)
+
+
+snapshot = pd.read_parquet(r'C:\Users\UMUE\Documents\ES4E LOST PUSH SCHEDULE\risk_snapshot.parquet')
+df = build_df()
+
+track = snapshot.merge(df[['METERNO', 'LABEL', 'FIRST_RECONFIG']].drop_duplicates('METERNO'),
+                       on='METERNO', how='left')
+track['LABEL'] = track['LABEL'].fillna('not_found')
+track['CHECK_DATE'] = pd.Timestamp.today().normalize()
+
+print(pd.crosstab(track['RISK_TIER'], track['LABEL'], margins=True))
+track.to_parquet(r'C:\Users\UMUE\Documents\ES4E LOST PUSH SCHEDULE\risk_tracking.parquet', index=False)
+
+
