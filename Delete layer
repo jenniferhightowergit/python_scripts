@@ -1,106 +1,120 @@
 /* =====================================================================
-   MASS PING: IS THE METER ACTUALLY USING POWER?  (draft, Dec 14 2026)
-   Connection: EDW (same one the mass ping query uses for CENTRALSERVICES).
-   Run PART 1 first. PART 2 uses placeholder names in <ANGLE_BRACKETS>
-   that PART 1 will tell us how to fill in.
+   MASS PING: IS THE METER ACTUALLY USING POWER?   (v2, Dec 14 2026)
+   Connection: EDW (CENTRALSERVICES = Command Center; CADPROD is here too).
+   CC&B (CISADM) is on ODSPRD, so it can't be joined here; the notebook
+   bridges the two by meter number.
 
-   Known so far: CENTRALSERVICES has AMSMETERS_VW, VW_METERS, VW_ENDPOINTS,
-   VW_EVENTLOG, VW_EVENTTYPES (from the NCM scripts). Command Center's
-   endpoint page shows Switch State, Initial/Latest kWh, Last Good Packet,
-   and a Readings tab with Meter Read Date + kWh (+kWh) per read.
+   Confirmed in CENTRALSERVICES (Jennifer's discovery, Dec 14):
+     AMSMETERS_VW            ENDPOINTID, METERID, METERNO, ESIID, PREMISE,
+                             STATUSCD_DESCR, LASTBILLABLEREAD,
+                             LASTSTATUSCHANGED, LASTPACKETRECEIVED, ...
+     VW_ENDPOINTPROPERTIES   SDSWITCHSTATE (number)
+     VW_ENDPOINTLATESTVALUES METERKWHDELIVERED, METERKWHRECEIVED, NETKWH,
+                             LASTGOODMETERKWHDELIVERED (date), ...
+     VW_MR_DLY_READSEXTRACT  KWH, NEG_KWH  (daily register reads)
+     VW_INTERVALDATA         INTERVALSTARTDATE, INTERVALVALUE,
+                             INTERVALCHANNELNO, INTERVALTYPEID,
+                             INTERVALSTATUSID
+     VW_ENDPOINTS            LASTGOODPACKET, LASTPACKETRECEIVED, INITIALKWH
+   Still needed: the join key and read-date column of each view (the
+   keyword search only showed kWh/switch/date-ish columns), and what the
+   SDSWITCHSTATE numbers mean. PART 1 gets both.
    ===================================================================== */
 
 
 /* =====================================================================
-   PART 1. DISCOVERY (each query is quick)
+   PART 1. ONE FOLLOW-UP (two quick queries)
    ===================================================================== */
 
--- 1a. Views/tables in CENTRALSERVICES that look like readings or intervals
-SELECT owner, object_name, object_type
-FROM   all_objects
-WHERE  owner = 'CENTRALSERVICES'
-AND    object_type IN ('TABLE','VIEW')
-AND   (object_name LIKE '%READ%' OR object_name LIKE '%INTERVAL%'
-    OR object_name LIKE '%LOADPROFILE%' OR object_name LIKE '%LP%'
-    OR object_name LIKE '%USAGE%' OR object_name LIKE '%REGISTER%'
-    OR object_name LIKE '%SWITCH%' OR object_name LIKE '%DISCONNECT%')
-ORDER  BY object_name;
-
--- 1b. Any column about kWh, reads, intervals or the switch, anywhere in CENTRALSERVICES
-SELECT table_name, column_name, data_type
+-- 1a. Every column of the four views we'll use
+SELECT table_name, column_id, column_name, data_type
 FROM   all_tab_columns
 WHERE  owner = 'CENTRALSERVICES'
-AND   (column_name LIKE '%KWH%' OR column_name LIKE '%SWITCH%'
-    OR column_name LIKE '%DISCONN%' OR column_name LIKE '%INTERVAL%'
-    OR column_name LIKE '%READDATE%' OR column_name LIKE '%READ_DATE%'
-    OR column_name LIKE '%READTIME%' OR column_name LIKE '%PACKET%')
-ORDER  BY table_name, column_name;
+AND    table_name IN ('VW_MR_DLY_READSEXTRACT','VW_ENDPOINTLATESTVALUES',
+                      'VW_ENDPOINTPROPERTIES','VW_INTERVALDATA')
+ORDER  BY table_name, column_id;
 
--- 1c. Every column in AMSMETERS_VW (is switch state or latest kWh already there?)
-SELECT column_name, data_type
-FROM   all_tab_columns
-WHERE  owner = 'CENTRALSERVICES' AND table_name = 'AMSMETERS_VW'
-ORDER  BY column_id;
-
--- 1d. Once 1a/1b name a readings view, look at one meter to see its shape.
---     151685608LG is the disconnected-but-talking example (flat 27831.656 kWh).
--- SELECT * FROM centralservices.<READINGS_VIEW> r
--- WHERE  r.<METER_KEY> = <that meter's METERID or METERNO>
--- AND    r.<READ_DATE> >= TRUNC(SYSDATE) - 7
--- ORDER  BY r.<READ_DATE>;
+-- 1b. Switch state codes: counts per value, and the value for the known
+--     disconnected meter 151685608LG (Command Center shows "Disconnected").
+--     [ASSUMPTION] VW_ENDPOINTPROPERTIES is keyed by ENDPOINTID.
+SELECT p.sdswitchstate, COUNT(*) AS endpoints,
+       MAX(CASE WHEN a.meterno = '151685608LG' THEN 'KNOWN DISCONNECTED' END) AS example
+FROM   centralservices.vw_endpointproperties p
+JOIN   centralservices.amsmeters_vw a ON a.endpointid = p.endpointid
+GROUP  BY p.sdswitchstate
+ORDER  BY p.sdswitchstate;
 
 
 /* =====================================================================
-   PART 2. CONSUMPTION CHECK (fill placeholders after PART 1)
-   For each mass ping meter: the first register read on/after the
-   completion date, the latest read, the kWh used in between, and the
-   switch state.
-     kwh_used > <THRESHOLD>        -> USING POWER (the real problem)
-     kwh_used ~ 0, still reading   -> TALKING, NOT USING POWER
-     no reads since completion     -> NOT COMMUNICATING
-   THRESHOLD: start at 1 kWh to ignore rounding; tune it on the test set.
+   PART 2. CONSUMPTION CHECK
+   Names in <ANGLE_BRACKETS> come from 1a. Most likely guesses are given.
+   For each mass ping meter:
+     baseline_kwh = first daily register read on/after the completion date
+     latest_kwh   = latest register value (endpoint latest values)
+     kwh_used     = latest_kwh - baseline_kwh
+     switch_state = SDSWITCHSTATE
    ===================================================================== */
-WITH mp AS (   -- mass ping meters and completion dates (from query 1)
-    SELECT METER_NUMBER, TO_DATE(U_COMPLETE_DATE, 'YYYY/MM/DD') AS complete_dt
-    FROM   ( /* the mass ping query, or a temp table loaded from the notebook */ )
+WITH mp AS (   -- mass ping meters (paste the mass ping query here, or
+               -- load METER_NUMBER + U_COMPLETE_DATE into a temp table)
+    SELECT METER_NUMBER,
+           TO_DATE(U_COMPLETE_DATE, 'YYYY/MM/DD') AS complete_dt
+    FROM   ( /* mass ping query */ )
 ),
-reads AS (
-    SELECT mp.METER_NUMBER, mp.complete_dt,
-           r.<READ_DATE> AS read_dt, r.<KWH> AS kwh
+base AS (      -- first daily read on/after completion
+    SELECT mp.METER_NUMBER,
+           MIN(d.<READ_DATE>)                                         AS baseline_dt,
+           MIN(d.kwh) KEEP (DENSE_RANK FIRST ORDER BY d.<READ_DATE>)  AS baseline_kwh
     FROM   mp
-    JOIN   centralservices.amsmeters_vw a ON a.METERNO = mp.METER_NUMBER
-    JOIN   centralservices.<READINGS_VIEW> r ON r.<METER_KEY> = a.METERID
-    WHERE  r.<READ_DATE> >= mp.complete_dt
+    JOIN   centralservices.vw_mr_dly_readsextract d
+           ON d.<METER_KEY /* likely METERNO or METERID */> = mp.METER_NUMBER
+    WHERE  d.<READ_DATE> >= mp.complete_dt
+    GROUP  BY mp.METER_NUMBER
 )
-SELECT METER_NUMBER,
-       MIN(complete_dt)                                              AS complete_dt,
-       MIN(read_dt)                                                  AS first_read_dt,
-       MAX(read_dt)                                                  AS last_read_dt,
-       MIN(kwh) KEEP (DENSE_RANK FIRST ORDER BY read_dt)             AS first_kwh,
-       MAX(kwh) KEEP (DENSE_RANK LAST  ORDER BY read_dt)             AS last_kwh,
-       MAX(kwh) KEEP (DENSE_RANK LAST  ORDER BY read_dt)
-         - MIN(kwh) KEEP (DENSE_RANK FIRST ORDER BY read_dt)         AS kwh_used,
-       COUNT(*)                                                      AS read_count
-FROM   reads
-GROUP  BY METER_NUMBER;
-/* Then join switch state (from 1b/1c) and in the notebook:
-     USING POWER         kwh_used > threshold
-     TALKING, NO USAGE   kwh_used <= threshold (note switch state: Disconnected
-                         explains it; Connected + zero usage = vacant or no load)
-     NOT COMMUNICATING   no reads since complete_dt
-   Interval data, if available, gives the same answer at finer grain:
-   SUM(interval kWh) since complete_dt > threshold, or count of intervals > 0.
-   Watch for a meter reset or swap (last_kwh < first_kwh): flag, don't trust. */
+SELECT mp.METER_NUMBER,
+       mp.complete_dt,
+       a.lastpacketreceived,
+       a.lastbillableread,
+       p.sdswitchstate                         AS switch_state,
+       b.baseline_dt,
+       b.baseline_kwh,
+       lv.lastgoodmeterkwhdelivered            AS latest_kwh_dt,
+       lv.meterkwhdelivered                    AS latest_kwh,
+       lv.meterkwhdelivered - b.baseline_kwh   AS kwh_used,
+       CASE
+         WHEN a.lastpacketreceived IS NULL OR a.lastpacketreceived < mp.complete_dt
+              THEN 'NOT COMMUNICATING'
+         WHEN lv.meterkwhdelivered < b.baseline_kwh
+              THEN 'CHECK - REGISTER WENT DOWN (RESET OR SWAP?)'
+         WHEN lv.meterkwhdelivered - b.baseline_kwh > 1          -- threshold, tune on test set
+              THEN 'USING POWER'
+         WHEN b.baseline_kwh IS NULL
+              THEN 'TALKING - NO DAILY READ YET'
+         ELSE 'TALKING - NO USAGE'
+       END                                     AS usage_status
+FROM   mp
+JOIN   centralservices.amsmeters_vw            a  ON a.meterno     = mp.METER_NUMBER
+LEFT JOIN centralservices.vw_endpointproperties   p  ON p.endpointid  = a.endpointid
+LEFT JOIN centralservices.vw_endpointlatestvalues lv ON lv.<ENDPOINT_KEY /* likely ENDPOINTID */> = a.endpointid
+LEFT JOIN base b ON b.METER_NUMBER = mp.METER_NUMBER;
+
+/* Optional finer check with interval data (once 1a confirms the key and
+   which INTERVALCHANNELNO / INTERVALTYPEID is kWh delivered):
+   SELECT a.meterno, SUM(i.intervalvalue) AS interval_kwh_since_complete,
+          COUNT(CASE WHEN i.intervalvalue > 0 THEN 1 END) AS intervals_with_usage
+   FROM   centralservices.amsmeters_vw a
+   JOIN   centralservices.vw_intervaldata i ON i.<ENDPOINT_KEY> = a.endpointid
+   WHERE  a.meterno IN (...)
+   AND    i.intervalstartdate >= <complete_dt>
+   AND    i.intervalchannelno = <KWH_CHANNEL>
+   GROUP  BY a.meterno;
+*/
 
 
 /* =====================================================================
-   PART 3. TEST PLAN AGAINST HISTORICAL MASS PING RESULTS
-   - Take historical rows from the MASS PING RESULTS workbook.
-   - For each, compute kwh_used over a FIXED window after completion
-     (e.g. completion date to +7 days) instead of "to now", so old cases
-     are judged on what was known then.
-   - Compare with what the team found (column A / B / C outcomes):
-     how many confirmed-active meters the rule catches, and how many
-     "nothing found" meters it would have flagged anyway.
-   - Tune the threshold and window, then adopt.
+   PART 3. TEST AGAINST HISTORICAL MASS PING RESULTS
+   For old cases use a fixed window (completion date to +7 days) instead
+   of "latest": take the daily read on/after completion and the daily read
+   7 days later from VW_MR_DLY_READSEXTRACT, so each case is judged on what
+   was known at the time. Compare usage_status with the team's outcome
+   (columns A-C) to pick the kWh threshold and window.
    ===================================================================== */
