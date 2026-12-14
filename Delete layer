@@ -1,164 +1,217 @@
-# Mass Ping: add today's query results to the MASTER sheet.
-# Paste into a notebook cell after the cell that builds `mass_ping`
-# (and renames its columns to upper case).
-#
-# What it does
-#   - Opens the workbook, finds the last filled row in MASTER (column D).
-#   - Skips orders already in the sheet (same CCB_WR_NO), and rows with the
-#     same meter + completion date as an existing row.
-#   - Writes new rows starting at column D. Columns A-C stay blank for you.
-#   - Copies fonts, borders and fills from the last existing row, keeps
-#     account/order numbers as text (leading zeros), widens the filter range.
-#   - Saves a backup copy first, in a Backups folder next to the workbook.
-#
-# Close the workbook in Excel before running. Excel locks open files.
+/* =====================================================================
+   MASS PING: CC&B CHECKS FROM CISADM (replaces the manual CC&B lookup)
+   DRAFT, written from the standard Oracle CC&B data model. Oncor's
+   install may differ. Every assumption is tagged  [ASSUMPTION n]  and the
+   discovery queries in PART 1 confirm them. Run PART 1 first.
 
-import shutil
-from copy import copy
-from datetime import datetime
-from pathlib import Path
+   Evidence already in hand:
+   - The paper's CC&B screenshot shows "Demand Meter / 153271538LG /
+     153271538 - Active". So the badge number is the same as our
+     METER_NUMBER (e.g. 153271538LG)               -> [ASSUMPTION 1]
+   - Characteristics tab shows type INSTRATD (Instrument-Rated Flag) with
+     values Y/N, and TECHNLGY.                     -> used as-is
+   - The AMS knowledge base says the ODS connection has RPTUSER.OPS_FR_WR_VW
+     (work requests with BEINGWORKED / COMPLETED status, TRANS_ACTION).
+     That may be the better source for pending orders than CI_FA. See PART 2C.
 
-import pandas as pd
-from openpyxl import load_workbook
-from openpyxl.utils import get_column_letter
-
-WORKBOOK = Path(r"Z:\Mass Ping Process\MASS PING RESULTS - TESTING FOR AUTOMATION.xlsx")
-SHEET = "MASTER"
-FIRST_DATA_COL = 4  # column D
-
-# Sheet column order from D onward, matched to the query's column names.
-SHEET_COLUMNS = [
-    "METER_NUMBER", "ACCT_PREM1", "ONCOR_CIS_ORD_NUM", "CCB_WR_NO",
-    "GC_REMARKS", "CN", "DISPLAYNAME", "TITLE", "MGR_DISPLAYNAME",
-    "ACTION_TAKEN", "GC_MTR_REASON_REM", "NEW_METER", "GC_PREMISE_STATUS",
-    "U_COMPLETE_DATE", "STATUSCD_DESCR", "LASTBILLABLEREAD",
-]
-TEXT_COLUMNS = {"METER_NUMBER", "ACCT_PREM1", "ONCOR_CIS_ORD_NUM", "CCB_WR_NO",
-                "NEW_METER", "U_COMPLETE_DATE"}
+   CC&B quirk: empty key columns usually hold a single space ' ', not NULL.
+   That's why the code below checks NVL(TRIM(x), ' ') = ' '.
+   ===================================================================== */
 
 
-def as_text(value):
-    """Clean a value for a text cell: no 'nan', no trailing '.0'."""
-    if value is None or pd.isna(value):
-        return None
-    if isinstance(value, float) and value.is_integer():
-        value = int(value)
-    text = str(value).strip()
-    return text or None
+/* =====================================================================
+   PART 1. DISCOVERY QUERIES (each is quick; run on the CISADM connection)
+   ===================================================================== */
+
+-- 1a. Do the standard tables exist, and under which owner?
+SELECT owner, table_name
+FROM   all_tables
+WHERE  table_name IN ('CI_MTR','CI_MTR_CONFIG','CI_SP_MTR_HIST','CI_SP_MTR_EVT',
+                      'CI_SP','CI_MR','CI_MTR_CHAR','CI_FA','CI_FA_TYPE_L',
+                      'CI_SA','CI_SA_SP','CI_LOOKUP_VAL_L')
+ORDER  BY table_name;
+
+-- 1b. Column names for each (check against the columns used in PART 2)
+SELECT table_name, column_name, data_type
+FROM   all_tab_columns
+WHERE  owner = 'CISADM'
+AND    table_name IN ('CI_MTR','CI_SP_MTR_HIST','CI_SP_MTR_EVT','CI_SP','CI_FA','CI_SA')
+ORDER  BY table_name, column_id;
+
+-- 1c. [ASSUMPTION 1] badge number format. Expect 153271538LG / LG / 153271538.
+SELECT mtr_id, badge_nbr, mfg_cd, serial_nbr
+FROM   cisadm.ci_mtr
+WHERE  badge_nbr = '153271538LG';
+
+-- 1d. Status code meanings [ASSUMPTIONS 3, 5, 6, 7]
+SELECT field_name, field_value, descr
+FROM   cisadm.ci_lookup_val_l
+WHERE  language_cd = 'ENG'
+AND    field_name IN ('MTR_STATUS_FLG','SP_STATUS_FLG','SP_SRC_STATUS_FLG',
+                      'FA_STATUS_FLG','SA_STATUS_FLG','SP_MTR_EVT_FLG')
+ORDER  BY field_name, field_value;
+
+-- 1e. Field activity types: find the codes for investigate/Measurement
+--     Services, temp disconnect, temp reconnect and move out [ASSUMPTION 6]
+SELECT fa_type_cd, descr
+FROM   cisadm.ci_fa_type_l
+WHERE  language_cd = 'ENG'
+AND   (UPPER(descr) LIKE '%DISC%' OR UPPER(descr) LIKE '%RECON%'
+    OR UPPER(descr) LIKE '%MOVE%' OR UPPER(descr) LIKE '%MEASURE%'
+    OR UPPER(descr) LIKE '%INVEST%' OR UPPER(descr) LIKE '%MISC%')
+ORDER  BY fa_type_cd;
+
+-- 1f. Oncor custom tables that might hold work requests or orders
+SELECT owner, table_name
+FROM   all_tables
+WHERE  owner = 'CISADM'
+AND   (table_name LIKE 'CM%WR%' OR table_name LIKE 'CM%ORD%' OR table_name LIKE 'CM%FA%')
+ORDER  BY table_name;
 
 
-def as_complete_date(value):
-    """The sheet stores U_COMPLETE_DATE as text YYYYMMDD (e.g. 20260914)."""
-    if value is None or pd.isna(value):
-        return None
-    if isinstance(value, str):
-        return value.replace("/", "").replace("-", "").strip()[:8]
-    return pd.Timestamp(value).strftime("%Y%m%d")
+/* =====================================================================
+   PART 2. THE CHECKS
+   :meters stands for the mass ping meter list. If CISADM is on a different
+   database than EDW, the notebook passes the list in (see the Python
+   snippet at the bottom). Replace the IN list as needed.
+   ===================================================================== */
+
+/* ---- 2A. Meter, where it is installed now, Instrument-Rated flag -------
+   One row per meter.
+   [ASSUMPTION 2] Install/removal live in CI_SP_MTR_HIST + CI_SP_MTR_EVT,
+                  with SP_MTR_EVT_FLG 'I' = install, 'R' = removal, and the
+                  event date taken from the meter read (CI_MR.READ_DTTM).
+                  A history row with no 'R' event = currently installed.
+   [ASSUMPTION 3] CI_MTR.MTR_STATUS_FLG exists ('A' active / 'R' retired).
+   [ASSUMPTION 4] CI_SP.SP_SRC_STATUS_FLG shows connected/disconnected
+                  ('C' / 'D'); SP_STATUS_FLG is the SP's overall status.   */
+WITH mtr AS (
+    SELECT m.mtr_id, m.badge_nbr, m.mtr_status_flg
+    FROM   cisadm.ci_mtr m
+    WHERE  m.badge_nbr IN ('153271538LG' /* , ... mass ping meters */)
+),
+hist AS (   -- every SP this meter has been on, with install / removal dates
+    SELECT c.mtr_id, h.sp_id, h.sp_mtr_hist_id,
+           MAX(CASE WHEN e.sp_mtr_evt_flg = 'I' THEN r.read_dttm END) AS install_dttm,
+           MAX(CASE WHEN e.sp_mtr_evt_flg = 'R' THEN r.read_dttm END) AS removal_dttm
+    FROM   mtr
+    JOIN   cisadm.ci_mtr_config  c ON c.mtr_id = mtr.mtr_id
+    JOIN   cisadm.ci_sp_mtr_hist h ON h.mtr_config_id = c.mtr_config_id
+    JOIN   cisadm.ci_sp_mtr_evt  e ON e.sp_mtr_hist_id = h.sp_mtr_hist_id
+    LEFT JOIN cisadm.ci_mr       r ON r.mr_id = e.mr_id
+    GROUP  BY c.mtr_id, h.sp_id, h.sp_mtr_hist_id
+),
+cur AS (    -- where it is installed right now (removal_dttm empty)
+    SELECT mtr_id, sp_id, install_dttm,
+           ROW_NUMBER() OVER (PARTITION BY mtr_id ORDER BY install_dttm DESC) rn
+    FROM   hist
+    WHERE  removal_dttm IS NULL
+),
+last_rmv AS (   -- the most recent SP it was removed from
+    SELECT mtr_id, sp_id, removal_dttm,
+           ROW_NUMBER() OVER (PARTITION BY mtr_id ORDER BY removal_dttm DESC) rn
+    FROM   hist
+    WHERE  removal_dttm IS NOT NULL
+),
+instr AS (  -- latest INSTRATD characteristic
+    SELECT mtr_id, TRIM(char_val) AS instr_rated,
+           ROW_NUMBER() OVER (PARTITION BY mtr_id ORDER BY effdt DESC) rn
+    FROM   cisadm.ci_mtr_char
+    WHERE  char_type_cd = 'INSTRATD'
+)
+SELECT mtr.badge_nbr                  AS meter_number,
+       mtr.mtr_status_flg,
+       cur.sp_id                      AS current_sp_id,
+       sp.prem_id                     AS current_prem_id,
+       sp.sp_status_flg               AS current_sp_status,
+       sp.sp_src_status_flg           AS current_sp_connected,
+       cur.install_dttm               AS current_install_dttm,
+       lr.sp_id                       AS removed_from_sp_id,
+       lr.removal_dttm                AS last_removal_dttm,
+       NVL(i.instr_rated, 'N')        AS instr_rated
+FROM   mtr
+LEFT JOIN cur              ON cur.mtr_id = mtr.mtr_id AND cur.rn = 1
+LEFT JOIN cisadm.ci_sp sp  ON sp.sp_id   = cur.sp_id
+LEFT JOIN last_rmv lr      ON lr.mtr_id  = mtr.mtr_id AND lr.rn = 1
+LEFT JOIN instr i          ON i.mtr_id   = mtr.mtr_id AND i.rn = 1;
 
 
-def as_datetime(value):
-    if value is None or pd.isna(value):
-        return None
-    return pd.Timestamp(value).to_pydatetime()
+/* ---- 2B. Field activities on the meter's SP(s) since the completion ----
+   One row per FA. The notebook decides from these rows (see PART 3).
+   [ASSUMPTION 5] CI_FA has SP_ID, FA_TYPE_CD, FA_STATUS_FLG
+                  ('P' pending, 'C' complete, 'X' canceled), SCHED_DTTM,
+                  CRE_DTTM.
+   [ASSUMPTION 6] Type codes come from 1e. Fill in the three lists below.  */
+SELECT m.badge_nbr               AS meter_number,
+       fa.sp_id, fa.fa_id, fa.fa_type_cd, t.descr AS fa_type_descr,
+       fa.fa_status_flg, fa.cre_dttm, fa.sched_dttm,
+       CASE WHEN fa.fa_type_cd IN ('<TEMP_DISC_CODES>')  THEN 'TEMP_DISCONNECT'
+            WHEN fa.fa_type_cd IN ('<TEMP_RECON_CODES>') THEN 'TEMP_RECONNECT'
+            WHEN fa.fa_type_cd IN ('<INVESTIGATE_CODES>') THEN 'INVESTIGATE'
+            ELSE 'OTHER' END     AS fa_group
+FROM   cisadm.ci_mtr          m
+JOIN   cisadm.ci_mtr_config   c  ON c.mtr_id = m.mtr_id
+JOIN   cisadm.ci_sp_mtr_hist  h  ON h.mtr_config_id = c.mtr_config_id
+JOIN   cisadm.ci_fa           fa ON fa.sp_id = h.sp_id
+LEFT JOIN cisadm.ci_fa_type_l t  ON t.fa_type_cd = fa.fa_type_cd AND t.language_cd = 'ENG'
+WHERE  m.badge_nbr IN ('153271538LG' /* , ... */)
+AND    fa.cre_dttm >= TRUNC(SYSDATE) - 60          -- recent activity only
+ORDER  BY m.badge_nbr, fa.cre_dttm;
 
 
-def append_to_master(df, workbook=WORKBOOK, sheet=SHEET):
-    df = df.rename(columns=str.upper)
-    missing = [c for c in SHEET_COLUMNS if c not in df.columns]
-    if missing:
-        raise KeyError(f"Query results are missing columns: {missing}")
-
-    # Backup first
-    backup_dir = workbook.parent / "Backups"
-    backup_dir.mkdir(exist_ok=True)
-    backup = backup_dir / f"{workbook.stem}_{datetime.now():%Y%m%d_%H%M%S}{workbook.suffix}"
-    shutil.copy2(workbook, backup)
-
-    wb = load_workbook(workbook)
-    ws = wb[sheet]
-    col = {name: FIRST_DATA_COL + i for i, name in enumerate(SHEET_COLUMNS)}
-
-    # Last row that has a meter number (ws.max_row can include empty formatted rows)
-    last_row = 1
-    for r in range(ws.max_row, 1, -1):
-        if ws.cell(r, col["METER_NUMBER"]).value not in (None, ""):
-            last_row = r
-            break
-
-    # What is already in the sheet
-    existing_orders, existing_meter_dates = set(), set()
-    for r in range(2, last_row + 1):
-        order = as_text(ws.cell(r, col["CCB_WR_NO"]).value)
-        meter = as_text(ws.cell(r, col["METER_NUMBER"]).value)
-        date = as_complete_date(ws.cell(r, col["U_COMPLETE_DATE"]).value)
-        if order:
-            existing_orders.add(order)
-        if meter:
-            existing_meter_dates.add((meter, date))
-
-    last_col = FIRST_DATA_COL + len(SHEET_COLUMNS) - 1
-    template_row = last_row if last_row > 1 else None
-    added = skipped = 0
-    row = last_row
-
-    for rec in df.to_dict("records"):
-        order = as_text(rec["CCB_WR_NO"])
-        meter = as_text(rec["METER_NUMBER"])
-        date = as_complete_date(rec["U_COMPLETE_DATE"])
-        if (order and order in existing_orders) or (meter, date) in existing_meter_dates:
-            skipped += 1
-            continue
-        existing_orders.add(order)
-        existing_meter_dates.add((meter, date))
-
-        row += 1
-        # Copy the look of the last existing row, columns A through the last column
-        if template_row:
-            for c in range(1, last_col + 1):
-                src, dst = ws.cell(template_row, c), ws.cell(row, c)
-                if src.has_style:
-                    dst.font, dst.border = copy(src.font), copy(src.border)
-                    if c >= FIRST_DATA_COL:  # don't carry a highlight in A-C forward
-                        dst.fill = copy(src.fill)
-                    dst.alignment, dst.protection = copy(src.alignment), copy(src.protection)
-                    dst.number_format = src.number_format
-        # A-C are filled in by hand: make sure they are empty
-        for c in range(1, FIRST_DATA_COL):
-            ws.cell(row, c).value = None
-
-        for name in SHEET_COLUMNS:
-            cell = ws.cell(row, col[name])
-            value = rec[name]
-            if name == "U_COMPLETE_DATE":
-                cell.value = as_complete_date(value)
-                cell.number_format = "@"
-            elif name == "LASTBILLABLEREAD":
-                cell.value = as_datetime(value)
-                cell.number_format = "mm/dd/yyyy hh:mm:ss"
-            elif name in TEXT_COLUMNS:
-                cell.value = as_text(value)
-                cell.number_format = "@"
-            else:
-                cell.value = as_text(value)
-        added += 1
-
-    # Widen the filter (or the Excel table, if MASTER is formatted as one)
-    new_ref = f"A1:{get_column_letter(max(last_col, ws.max_column))}{max(row, 2)}"
-    if ws.tables:
-        for table in ws.tables.values():
-            table.ref = new_ref
-            if table.autoFilter is not None:
-                table.autoFilter.ref = new_ref
-    elif ws.auto_filter.ref:
-        ws.auto_filter.ref = new_ref
-
-    try:
-        wb.save(workbook)
-    except PermissionError:
-        raise PermissionError(f"Close '{workbook.name}' in Excel and run this cell again.") from None
-
-    print(f"Added {added} row(s), skipped {skipped} already in the sheet. Backup: {backup}")
-    return added, skipped
+/* ---- 2C. Alternative for pending orders: the ODS work-request view ----
+   Already used by your NCM / Self Checks scripts on the ODS connection.
+   Join through RPTUSER.CM_ALL_TOWN_VW the same way those scripts do.    */
+-- SELECT ... FROM rptuser.ops_fr_wr_vw WHERE wr_status = 'BEINGWORKED' ...
 
 
-append_to_master(mass_ping)
+/* ---- 2D. Move-out: service agreements stopped on that SP ---------------
+   [ASSUMPTION 7] CI_SA_SP links SA to SP; CI_SA.SA_STATUS_FLG
+                  '40' stopped / '60' closed, END_DT = stop date.
+                  Confirm codes with 1d.                                   */
+SELECT m.badge_nbr AS meter_number, ss.sp_id, sa.sa_id,
+       sa.sa_status_flg, sa.start_dt, sa.end_dt
+FROM   cisadm.ci_mtr          m
+JOIN   cisadm.ci_mtr_config   c  ON c.mtr_id = m.mtr_id
+JOIN   cisadm.ci_sp_mtr_hist  h  ON h.mtr_config_id = c.mtr_config_id
+JOIN   cisadm.ci_sa_sp        ss ON ss.sp_id = h.sp_id
+JOIN   cisadm.ci_sa           sa ON sa.sa_id = ss.sa_id
+WHERE  m.badge_nbr IN ('153271538LG' /* , ... */)
+AND    sa.end_dt >= TRUNC(SYSDATE) - 60
+ORDER  BY m.badge_nbr, sa.end_dt;
+
+
+/* =====================================================================
+   PART 3. SUGGESTED ACTION FOR COLUMN A (applied in the notebook)
+   Order matters: the first rule that matches wins.
+   1. Meter installed and active on an SP now (2A current_sp_id filled,
+      installed on/after the completion date)
+        -> "NO ACTION - ACTIVE ON PREMISE"  (temp reconnect or new ESI LOC;
+           say "NEW LOCATION" if current_prem_id differs from ACCT_PREM1)
+   2. An INVESTIGATE FA (or ODS work request) is pending  (2B)
+        -> "NO ACTION - ORDER PENDING"
+   3. TEMP_DISCONNECT completed and no TEMP_RECONNECT completed after it (2B)
+        -> "CREATE MS URGENT MISC" (or "CREATE METER TECH MISC" if instr_rated = 'Y')
+   4. SA stopped on the SP since the completion date (2D, move-out)
+        -> same as rule 3
+   5. Anything else
+        -> "REVIEW" (a person decides)
+   These follow the paper procedure. The wording for column A is a
+   suggestion, so change it to match what your team writes today.
+   ===================================================================== */
+
+/* Python: pass a long meter list into the queries (1,000 per IN list).
+   cisadm_engine is a placeholder for however you connect to the CC&B
+   database (likely the ODS keyring connection).
+
+   from sqlalchemy import text, bindparam
+   def run_for_meters(sql_with_in_meters, meters, engine, chunk=1000):
+       q = text(sql_with_in_meters).bindparams(bindparam("meters", expanding=True))
+       parts = []
+       with engine.connect() as con:
+           for i in range(0, len(meters), chunk):
+               parts.append(pd.read_sql(q, con, params={"meters": meters[i:i+chunk]}))
+       return pd.concat(parts, ignore_index=True)
+
+   ...and in the SQL write  WHERE m.badge_nbr IN :meters
+*/
