@@ -1,180 +1,55 @@
-/* =====================================================================
-   MASS PING PROCESS: SQL
-   Source: printed procedure by Christine Bush (10/9/2019, last modified 4/30/2026)
-   Part A = exact transcription.  Part B = improved versions.
-   ===================================================================== */
-
-
-/* =====================================================================
-   PART A1. ORIGINAL QUERY 1 (transcribed as printed)
-   "Find the work orders completed the previous business day by the field.
-    Update the query to trunc(sysdate) -3 on Mondays to capture the work
-    orders completed on the weekend."
-   (Handwritten "EDW" next to this step on the printout.)
-   ===================================================================== */
-SELECT VW_ORDER_INFO.MTR_NO||''||VW_ORDER_INFO.MFG_CODE as METER_NUMBER,
-       VW_ORDER_INFO.ACCT_PREM1,
-       VW_ORDER_INFO.ONCOR_CIS_ORD_NUM,
-       VW_ORDER_INFO.CCB_WR_NO,
-       VW_ORDER_COMPLETION.GC_REMARKS,
-       VW_PERSL_TO_LDAP.CN,
-       VW_PERSL_TO_LDAP.DISPLAYNAME,
-       VW_PERSL_TO_LDAP.TITLE,
-       VW_PERSL_TO_LDAP.MGR_DISPLAYNAME,
-       VW_ORDER_COMPLETION.ACTION_TAKEN,
-       VW_ORDER_COMPLETION.GC_MTR_REASON_REM,
-       VW_ORDER_COMPLETION.gcx_meter_serial||''||VW_ORDER_COMPLETION.gcx_mfr_code as New_Meter,
-       VW_ORDER_COMPLETION.gc_premise_status,
-       VW_ORDER_COMPLETION.U_COMPLETE_DATE
-FROM CADPROD.VW_ORDER_INFO, CADPROD.VW_ORDER_COMPLETION, CADPROD.VW_PERSL_TO_LDAP
-WHERE (VW_ORDER_INFO.EID = VW_ORDER_COMPLETION.EID)
-AND (SUBSTR(VW_ORDER_COMPLETION.PERSONNEL_ID_1,1,4) = VW_PERSL_TO_LDAP.CN)
-AND (VW_ORDER_COMPLETION.ACTION_TAKEN in ('MO','MR','RS','RM'))
-AND ((TO_DATE(U_COMPLETE_DATE ,'YYYY/MM/DD') >= trunc(sysdate) -1 ) AND (TO_DATE(U_COMPLETE_DATE
-,'YYYY/MM/DD') <= trunc(sysdate) ));
-
-
-/* =====================================================================
-   PART A2. ORIGINAL QUERY 2 (transcribed as printed)
-   "Get meter status and LASTBILLABLEREAD in Command Center.
-    **Insert the meter from the above query"
-   Column list starts at the bottom of page 1 and continues at the top of
-   page 2. The three meter numbers are just examples on the printout.
-   ===================================================================== */
-SELECT METERID,ENDPOINTID,METERNO,
-       ESIID,PREMISE,
-       STATUSCD_DESCR,
-       ENDPOINTTYPEID,
-       ENDPOINTTYPE_DESCR,
-       LASTBILLABLEREAD,
-       LASTSTATUSCHANGED,
-       MODULE_FMWVERSION,
-       BILLINGCYCLEID,
-       METERTYPEID,
-       MULTIPLIER,METER_FORM,BASE,
-       METER_CLASS,
-       METERPGMCD,
-       LASTRESETDAY
-FROM CENTRALSERVICES.AMSMETERS_VW
-where METERNO IN ('151952793LG',
-'163779871LG',
-'167456530LG');
-
-
-/* =====================================================================
-   PART B1. IMPROVED QUERY 1: automatic Monday lookback
-   Same columns and filters as the original. Changes:
-     - Looks back 3 days on Monday (Fri/Sat/Sun) and 1 day otherwise,
-       so nobody has to edit the query.
-     - Table aliases and ANSI joins (same results, easier to read).
-     - The day-name check forces English so it works whatever the
-       session language is.
-   ===================================================================== */
-SELECT oi.MTR_NO || oi.MFG_CODE                      AS METER_NUMBER,
-       oi.ACCT_PREM1,
-       oi.ONCOR_CIS_ORD_NUM,
-       oi.CCB_WR_NO,
-       oc.GC_REMARKS,
-       l.CN,
-       l.DISPLAYNAME,
-       l.TITLE,
-       l.MGR_DISPLAYNAME,
-       oc.ACTION_TAKEN,
-       oc.GC_MTR_REASON_REM,
-       oc.gcx_meter_serial || oc.gcx_mfr_code        AS New_Meter,
-       oc.gc_premise_status,
-       oc.U_COMPLETE_DATE
-FROM   CADPROD.VW_ORDER_INFO       oi
-JOIN   CADPROD.VW_ORDER_COMPLETION oc ON oc.EID = oi.EID
-JOIN   CADPROD.VW_PERSL_TO_LDAP    l  ON l.CN  = SUBSTR(oc.PERSONNEL_ID_1, 1, 4)
-WHERE  oc.ACTION_TAKEN IN ('MO','MR','RS','RM')
-AND    TO_DATE(oc.U_COMPLETE_DATE, 'YYYY/MM/DD')
-         >= TRUNC(SYSDATE)
-            - CASE WHEN TO_CHAR(SYSDATE, 'DY', 'NLS_DATE_LANGUAGE=ENGLISH') = 'MON'
-                   THEN 3 ELSE 1 END
-AND    TO_DATE(oc.U_COMPLETE_DATE, 'YYYY/MM/DD') <= TRUNC(SYSDATE);
-
-
-/* =====================================================================
-   PART B2. Replace "format the meter output and paste into the IN list"
-
-   Query 1 (CADPROD, likely EDW) and query 2 (CENTRALSERVICES, Command
-   Center) are probably on different databases, so pick whichever applies.
-   ===================================================================== */
-
-/* ---- Option 1: both schemas reachable from one connection -----------
-   (same database, or a database link exists; for a link, add @linkname
-   after AMSMETERS_VW). This also replaces the VLOOKUP step: it returns
-   Mass Ping 1 with STATUSCD_DESCR and LASTBILLABLEREAD already on the end.
-   LEFT JOIN keeps meters that are not found in Command Center.          */
-WITH mass_ping_1 AS (
-    SELECT oi.MTR_NO || oi.MFG_CODE                      AS METER_NUMBER,
-           oi.ACCT_PREM1,
-           oi.ONCOR_CIS_ORD_NUM,
-           oi.CCB_WR_NO,
-           oc.GC_REMARKS,
-           l.CN,
-           l.DISPLAYNAME,
-           l.TITLE,
-           l.MGR_DISPLAYNAME,
-           oc.ACTION_TAKEN,
-           oc.GC_MTR_REASON_REM,
-           oc.gcx_meter_serial || oc.gcx_mfr_code        AS New_Meter,
-           oc.gc_premise_status,
-           oc.U_COMPLETE_DATE
-    FROM   CADPROD.VW_ORDER_INFO       oi
-    JOIN   CADPROD.VW_ORDER_COMPLETION oc ON oc.EID = oi.EID
-    JOIN   CADPROD.VW_PERSL_TO_LDAP    l  ON l.CN  = SUBSTR(oc.PERSONNEL_ID_1, 1, 4)
-    WHERE  oc.ACTION_TAKEN IN ('MO','MR','RS','RM')
-    AND    TO_DATE(oc.U_COMPLETE_DATE, 'YYYY/MM/DD')
-             >= TRUNC(SYSDATE)
-                - CASE WHEN TO_CHAR(SYSDATE, 'DY', 'NLS_DATE_LANGUAGE=ENGLISH') = 'MON'
-                       THEN 3 ELSE 1 END
-    AND    TO_DATE(oc.U_COMPLETE_DATE, 'YYYY/MM/DD') <= TRUNC(SYSDATE)
+/* Mass Ping: Jennifer's MassPing.ipynb query, tuned for speed.
+   Same logic and output as the notebook. Changes are marked  -- CHANGED.
+   The METER_LIST FROM/JOIN lines were off-screen in the screenshots, so
+   they are reconstructed from the paper procedure. Check them against
+   the notebook. */
+WITH ORDER_COMPLETION AS (
+    SELECT OC.EID,
+           OC.GC_REMARKS,
+           OC.ACTION_TAKEN,
+           OC.GC_MTR_REASON_REM,
+           OC.GCX_METER_SERIAL || OC.GCX_MFR_CODE        NEW_METER,
+           OC.GC_PREMISE_STATUS,
+           TO_DATE(OC.U_COMPLETE_DATE, 'YYYY/MM/DD')    U_COMPLETE_DATE,
+           SUBSTR(OC.PERSONNEL_ID_1, 1, 4)              PERSONEL_ID
+    FROM   CADPROD.VW_ORDER_COMPLETION OC
+    WHERE  TRIM(UPPER(OC.ACTION_TAKEN)) IN ('MO', 'MR', 'RS', 'RM')
+    -- CHANGED: date filter moved here and compared on the raw text column,
+    -- so Oracle can skip old rows before converting or joining anything.
+    -- Works because 'YYYY/MM/DD' text sorts in date order.
+    AND    OC.U_COMPLETE_DATE >= TO_CHAR(TRUNC(SYSDATE)
+                                   - CASE WHEN TRUNC(SYSDATE) = TRUNC(SYSDATE, 'IW')
+                                          THEN 3 ELSE 1 END, 'YYYY/MM/DD')
+    AND    OC.U_COMPLETE_DATE <  TO_CHAR(TRUNC(SYSDATE) + 1, 'YYYY/MM/DD')
+),
+METER_LIST AS (
+    SELECT /*+ MATERIALIZE */                    -- CHANGED: build the small list once, then look up meters
+           OI.MTR_NO || OI.MFG_CODE AS METER_NUMBER,
+           OI.ACCT_PREM1,
+           OI.ONCOR_CIS_ORD_NUM,
+           OI.CCB_WR_NO,
+           OC.GC_REMARKS,
+           P.CN,
+           P.DISPLAYNAME,
+           P.TITLE,                              -- CHANGED: on the paper's query, missing from the notebook
+           P.MGR_DISPLAYNAME,                    -- CHANGED: same
+           OC.ACTION_TAKEN,
+           OC.GC_MTR_REASON_REM,
+           OC.NEW_METER,
+           OC.GC_PREMISE_STATUS,
+           OC.U_COMPLETE_DATE
+    FROM   ORDER_COMPLETION OC
+    JOIN   CADPROD.VW_ORDER_INFO    OI ON OI.EID = OC.EID          -- reconstructed
+    JOIN   CADPROD.VW_PERSL_TO_LDAP P  ON P.CN   = OC.PERSONEL_ID
+    -- CHANGED: the date WHERE that was here now lives in ORDER_COMPLETION
 )
-SELECT mp.*,
-       am.STATUSCD_DESCR,
-       am.LASTBILLABLEREAD
-FROM   mass_ping_1 mp
-LEFT JOIN CENTRALSERVICES.AMSMETERS_VW am ON am.METERNO = mp.METER_NUMBER;
-
-
-/* ---- Option 2: separate databases, no link (stopgap until Python) ----
-   Run this on the query 1 database. It returns ONE cell holding the
-   finished IN list, e.g.  '151952793LG','163779871LG',...
-   Copy that cell in place of the meter list in query 2.
-   Limits: Oracle allows at most 1,000 values in an IN list, and LISTAGG
-   output is capped at 4,000 characters (about 280 meters). Fine for a
-   normal day; the Python step will remove both limits.                 */
-SELECT LISTAGG('''' || METER_NUMBER || '''', ',')
-         WITHIN GROUP (ORDER BY METER_NUMBER) AS IN_LIST
-FROM (
-    SELECT DISTINCT oi.MTR_NO || oi.MFG_CODE AS METER_NUMBER
-    FROM   CADPROD.VW_ORDER_INFO       oi
-    JOIN   CADPROD.VW_ORDER_COMPLETION oc ON oc.EID = oi.EID
-    JOIN   CADPROD.VW_PERSL_TO_LDAP    l  ON l.CN  = SUBSTR(oc.PERSONNEL_ID_1, 1, 4)
-    WHERE  oc.ACTION_TAKEN IN ('MO','MR','RS','RM')
-    AND    TO_DATE(oc.U_COMPLETE_DATE, 'YYYY/MM/DD')
-             >= TRUNC(SYSDATE)
-                - CASE WHEN TO_CHAR(SYSDATE, 'DY', 'NLS_DATE_LANGUAGE=ENGLISH') = 'MON'
-                       THEN 3 ELSE 1 END
-    AND    TO_DATE(oc.U_COMPLETE_DATE, 'YYYY/MM/DD') <= TRUNC(SYSDATE)
-);
-
-/* Query 2, cleaned up, ready for the pasted list (or a Python bind list). */
-SELECT METERID, ENDPOINTID, METERNO,
-       ESIID, PREMISE,
-       STATUSCD_DESCR,
-       ENDPOINTTYPEID,
-       ENDPOINTTYPE_DESCR,
-       LASTBILLABLEREAD,
-       LASTSTATUSCHANGED,
-       MODULE_FMWVERSION,
-       BILLINGCYCLEID,
-       METERTYPEID,
-       MULTIPLIER, METER_FORM, BASE,
-       METER_CLASS,
-       METERPGMCD,
-       LASTRESETDAY
-FROM   CENTRALSERVICES.AMSMETERS_VW
-WHERE  METERNO IN (/* paste IN_LIST here */);
+SELECT ML.*,
+       AMS_MTRS.STATUSCD_DESCR,
+       AMS_MTRS.LASTBILLABLEREAD
+FROM   CENTRALSERVICES.AMSMETERS_VW AMS_MTRS
+JOIN   METER_LIST ML
+       -- CHANGED: no TRIM on METERNO, so an index on it can be used.
+       -- If row counts drop versus the old version, put TRIM back.
+       ON AMS_MTRS.METERNO = TRIM(ML.METER_NUMBER)
+WHERE  UPPER(TRIM(AMS_MTRS.STATUSCD_DESCR)) NOT IN ('LOST', 'INVENTORY')
+AND    AMS_MTRS.LASTBILLABLEREAD >= ML.U_COMPLETE_DATE + 1;   -- meters still reading
