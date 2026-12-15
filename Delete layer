@@ -3,7 +3,7 @@
 # Run the cells top to bottom. What each part does:
 # 1. **Mass ping list** (EDW): field orders completed since the last business day (MO/MR/RS/RM), with Command Center status.
 # 2. **CC&B checks** (ODSPRD / CISADM): where the meter is installed now, pending investigate orders, temp disconnect without reconnect, move-out, Instrument-Rated flag.
-# 3. **Usage check** (AMODSSEP / CENTRALSERVICES): is the meter still communicating, and has it used kWh since the completion date?
+# 3. **Usage check** (EDW / CENTRALSERVICES; EDW is the AMODSSEP connection): is the meter still communicating, and has it used kWh since the completion date?
 # 4. **Column A**: a suggested action from 2 + 3, for a person to confirm.
 # 5. **Append to MASTER**: new rows only, backup first. Close the workbook in Excel before this step.
 #
@@ -18,12 +18,11 @@ SHEET = "MASTER"
 USAGE_THRESHOLD_KWH = 1.0      # more than this since completion = "USING POWER"
 CHUNK = 1000                   # Oracle allows 1,000 values per IN list
 
-# Database connections. Replace the three lines below with however you create
-# engines today. Your MassPing notebook already has edw_alchemy_engine.
-# For ODSPRD and AMODSSEP, use the same pattern (keyring + SQLAlchemy).
-# edw_engine      = edw_alchemy_engine
-# ods_engine      = <engine for ODSPRD>      (CC&B / CISADM)
-# amodssep_engine = <engine for AMODSSEP>    (CENTRALSERVICES reads)
+# Database connections. EDW and AMODSSEP are the same database.
+# Your MassPing notebook already creates edw_alchemy_engine; run that first.
+# For ODSPRD, create an engine the same way (keyring + SQLAlchemy).
+edw_engine = edw_alchemy_engine          # CADPROD + CENTRALSERVICES (EDW = AMODSSEP)
+# ods_engine = <engine for ODSPRD>       # CC&B / CISADM
 
 # %%
 import shutil
@@ -188,7 +187,7 @@ print(f"CC&B rows: {len(ccb)}")
 ccb.head()
 
 # %% [markdown]
-# ## 3. Usage check (AMODSSEP / CENTRALSERVICES)
+# ## 3. Usage check (EDW / CENTRALSERVICES)
 # Pulls daily reads since the earliest completion date, then measures each meter from its own completion date.
 # REC_INSERT_DTM is the read date (US Central). DATETIME is the meter clock and is often wrong.
 
@@ -223,7 +222,8 @@ def get_reads(meters, min_dt, engine, chunk=CHUNK):
 def usage_summary(mass_ping, reads, packets, threshold=USAGE_THRESHOLD_KWH):
     """One row per meter: kWh used since ITS completion date and a usage status."""
     first_complete = mass_ping.groupby("METER_NUMBER")["U_COMPLETE_DATE"].min().rename("COMPLETE_DT")
-    r = reads.merge(first_complete, left_on="METER_NUMBER", right_index=True)
+    r = reads.merge(first_complete.reset_index(), on="METER_NUMBER", how="inner")
+    r = r.reset_index(drop=True)
     r = r[r["REC_INSERT_DTM"] >= r["COMPLETE_DT"]].sort_values(["METER_NUMBER", "REC_INSERT_DTM"])
     g = r.groupby("METER_NUMBER").agg(DAILY_READS=("KWH", "size"),
                                       FIRST_KWH=("KWH", "first"), LAST_KWH=("KWH", "last"),
@@ -248,8 +248,8 @@ def usage_summary(mass_ping, reads, packets, threshold=USAGE_THRESHOLD_KWH):
 
 
 min_dt = mass_ping["U_COMPLETE_DATE"].min().to_pydatetime()
-reads = get_reads(meters, min_dt, amodssep_engine)
-packets = run_for_meters(PACKET_SQL, meters, amodssep_engine)
+reads = get_reads(meters, min_dt, edw_engine)
+packets = run_for_meters(PACKET_SQL, meters, edw_engine)
 usage = usage_summary(mass_ping, reads, packets)
 usage["USAGE_STATUS"].value_counts()
 
