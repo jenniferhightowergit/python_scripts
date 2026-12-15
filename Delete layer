@@ -1,5 +1,29 @@
-    reads = reads.copy()
-    reads["KWH"] = pd.to_numeric(reads["KWH"], errors="coerce")
-    reads["REC_INSERT_DTM"] = pd.to_datetime(reads["REC_INSERT_DTM"])
-    packets = packets.copy()
-    packets["LASTPACKETRECEIVED"] = pd.to_datetime(packets["LASTPACKETRECEIVED"])
+-- Open work request check: discovery queries (run on ODSPRD)
+-- Goal: find the open "Manual Work Request Verify Meter Data Request" on 200466739LG's premise,
+-- WR 08441789979127, ESI ID 10443720005198761, created 12-15-2026 09:47, status Being Worked.
+-- Note: ESI ID = '1044372' || ACCT_PREM1 (0005198761) for this meter.
+
+-- 1. Columns of the work request view the NCM / Self Checks scripts use
+SELECT column_name, data_type, data_length
+FROM   all_tab_columns
+WHERE  owner = 'RPTUSER' AND table_name = 'OPS_FR_WR_VW'
+ORDER  BY column_id;
+
+-- 2. Today's real example. If WR_ID is not the column name, use the one from query 1.
+SELECT *
+FROM   rptuser.ops_fr_wr_vw
+WHERE  TRIM(wr_id) = '08441789979127';
+
+-- 3. If query 2 finds nothing, look for other work request tables/views
+SELECT owner, object_name, object_type
+FROM   all_objects
+WHERE  object_type IN ('TABLE', 'VIEW')
+AND   (object_name LIKE '%WR%' OR object_name LIKE '%WORK%REQ%')
+AND    owner IN ('RPTUSER', 'CISADM')
+ORDER  BY owner, object_name;
+
+-- 4. Which statuses and request types exist (open vs closed). Swap in real column names.
+SELECT wr_status, COUNT(*)
+FROM   rptuser.ops_fr_wr_vw
+GROUP  BY wr_status
+ORDER  BY 2 DESC;
