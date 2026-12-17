@@ -37,6 +37,8 @@ PARAMS = {
 TICKETS_PARQUET = r"C:\Users\UMUE\Documents\Periodic testing S4eX behavior analysis\September_ticket_sample.parquet"
 METER_HIST_PARQUET = r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\METER_EFFECTIVEDATE_CHANGE.parquet"
 LOCATION_PARQUET = r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\df_location.parquet"
+HARDWARE_PARQUET = r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\hw_asset.parquet"
+S4E_MODEL_PATTERN = "%s4e%"   # wildcard on lower(hardware_model) that identifies S4E meters
 OUT_DIR = r"C:\Users\UMUE\Documents\Periodic testing S4eX behavior analysis\tableau"
 
 
@@ -55,35 +57,47 @@ def haversine(lat1, lon1, lat2, lon2):
 # STEP 0. STAGING - the only place that should know your source column names
 # ----------------------------------------------------------------------------------------------
 STAGING_SQL = f"""
+-- Locations: one row per esi_loc. Coordinates for tickets AND S4E meters come from here.
+CREATE OR REPLACE VIEW stg_location AS
+SELECT esi_loc, ANY_VALUE(latitude) AS latitude, ANY_VALUE(longitude) AS longitude
+FROM read_parquet('{LOCATION_PARQUET}')
+WHERE latitude IS NOT NULL AND longitude IS NOT NULL
+GROUP BY esi_loc;
+
+-- S4E meter list from the hardware table, using the hardware_model wildcard.
+CREATE OR REPLACE VIEW stg_s4e_list AS
+SELECT DISTINCT meterno, UPPER(hardware_model) AS hardware_model
+FROM read_parquet('{HARDWARE_PARQUET}')
+WHERE LOWER(hardware_model) LIKE '{S4E_MODEL_PATTERN}';
+
 -- One row per work order. Adjust names to your extract (sept_wr_sample2 / smart_group).
+-- Coordinates come from df_location by esi_loc, not from the extract's ZIP/city fallbacks:
+-- a ticket with no df_location match keeps NULL coordinates and stays out of the map,
+-- the distance measures and the nearby-S4E search.
 CREATE OR REPLACE VIEW stg_tickets AS
 SELECT
-    emp_num,
-    fname || ' ' || lname            AS tech_name,
-    serv_center_c,
-    ccb_wr_no                        AS wr_no,
-    meterno,
-    esi_loc,
-    typ_eng,
-    latitude,
-    longitude,
-    -- TODO add to the extract: which source the coordinates came from.
-    -- Your SQL falls back to ZIP+4 / ZIP5 / city medians; those must NOT be used for the
-    -- nearby-S4E search or the map will invent encounters around ZIP centroids.
-    -- e.g. CASE WHEN b.latitude IS NOT NULL THEN 'ESI' WHEN lo.median_zip_lat IS NOT NULL THEN 'ZIP9'
-    --           WHEN sho.median_zip_lat IS NOT NULL THEN 'ZIP5' ELSE 'CITY' END AS coord_source
-    'ESI'                            AS coord_source,
-    accept_datetime,
-    arrive_datetime,
-    complete_datetime,
-    is_incomplete,
-    CAST(isS4E AS INT)               AS is_s4e,
-    CAST(isRemovedonWR AS INT)       AS s4e_removed_on_wr,
-    CAST(isBatteryChange AS INT)     AS battery_change
-FROM read_parquet('{TICKETS_PARQUET}');
+    t.emp_num,
+    t.fname || ' ' || t.lname          AS tech_name,
+    t.serv_center_c,
+    t.ccb_wr_no                        AS wr_no,
+    t.meterno,
+    t.esi_loc,
+    t.typ_eng,
+    l.latitude,
+    l.longitude,
+    CASE WHEN l.esi_loc IS NOT NULL THEN 'ESI' ELSE 'None' END AS coord_source,
+    t.accept_datetime,
+    t.arrive_datetime,
+    t.complete_datetime,
+    t.is_incomplete,
+    CASE WHEN s.meterno IS NOT NULL THEN 1 ELSE 0 END AS is_s4e,   -- from hardware table
+    CAST(t.isRemovedonWR AS INT)       AS s4e_removed_on_wr,
+    CAST(t.isBatteryChange AS INT)     AS battery_change
+FROM read_parquet('{TICKETS_PARQUET}') t
+LEFT JOIN stg_location l ON l.esi_loc = t.esi_loc
+LEFT JOIN stg_s4e_list s ON s.meterno = t.meterno;
 
 -- S4E meters with the dates they were in the field (NOT current status).
--- TODO replace the S4E filter with your hardware lookup (asset table / typ code).
 CREATE OR REPLACE VIEW stg_s4e_meters AS
 SELECT
     h.meterno,
@@ -94,11 +108,30 @@ SELECT
     -- 3001-01-01 = still installed
     CAST(h.meter_removal_date AS DATE) AS removal_date
 FROM read_parquet('{METER_HIST_PARQUET}') h
-JOIN read_parquet('{LOCATION_PARQUET}') l USING (esi_loc)
-WHERE l.latitude IS NOT NULL
-  AND l.longitude IS NOT NULL
-  AND h.meterno IN (SELECT meterno FROM s4e_meter_list);  -- TODO: build s4e_meter_list from asset/hardware
+JOIN stg_location l ON l.esi_loc = h.esi_loc
+WHERE h.meterno IN (SELECT meterno FROM stg_s4e_list);
 """
+
+# Run these right after staging, before anything else. They show whether the joins work.
+STAGING_CHECKS = {
+    # esi_loc formats must match (e.g. both 10-char zero padded); a low rate means a format issue
+    "tickets matched to df_location":
+        "SELECT coord_source, COUNT(*) n, ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 1) pct FROM stg_tickets GROUP BY 1",
+    # what the wildcard is catching; every model listed should really be an S4E
+    "hardware models matched by wildcard":
+        "SELECT hardware_model, COUNT(*) n FROM stg_s4e_list GROUP BY 1 ORDER BY n DESC",
+    # meterno format must match between hardware and meter history (e.g. '115447627LG')
+    "S4E meters found in meter history":
+        """SELECT (SELECT COUNT(DISTINCT meterno) FROM stg_s4e_list) s4e_in_hardware,
+                  (SELECT COUNT(DISTINCT meterno) FROM read_parquet('""" + METER_HIST_PARQUET + """')
+                    WHERE meterno IN (SELECT meterno FROM stg_s4e_list)) s4e_in_history,
+                  (SELECT COUNT(DISTINCT meterno) FROM stg_s4e_meters) s4e_with_coords""",
+    # hardware flag vs the extract's old isS4E flag, if you still have it; they should mostly agree
+    "S4E tickets by hardware flag":
+        "SELECT is_s4e, COUNT(*) FROM stg_tickets GROUP BY 1",
+    "one row per meter in hardware":
+        "SELECT meterno, COUNT(*) n FROM read_parquet('" + HARDWARE_PARQUET + "') GROUP BY 1 HAVING COUNT(*) > 1 LIMIT 20",
+}
 
 # ----------------------------------------------------------------------------------------------
 # STEP 1. TICKET FACT  (one row per work order, ordered the same way everywhere)
@@ -425,6 +458,12 @@ def build(con: duckdb.DuckDBPyConnection, run_staging: bool = True):
         print(f"built {name}")
 
 
+def validate_staging(con):
+    for name, sql in STAGING_CHECKS.items():
+        print(f"--- {name}")
+        print(con.execute(sql).df().head(20).to_string(index=False))
+
+
 def validate(con):
     for name, sql in VALIDATION.items():
         df = con.execute(sql).df()
@@ -444,6 +483,8 @@ def export(con, out_dir=OUT_DIR):
 
 if __name__ == "__main__":
     con = duckdb.connect()
-    build(con)
+    con.execute(STAGING_SQL)
+    validate_staging(con)          # stop here and look before building the rest
+    build(con, run_staging=False)
     validate(con)
     export(con)
