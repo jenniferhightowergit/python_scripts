@@ -11,16 +11,20 @@ Builds six tables for the employee -> employee detail -> day -> day detail drill
   5. map_points        tickets + nearby S4E meters in one table (route map with S4E dots)
   6. nearby_s4e        one row per (technician, day, encountered S4E meter) (detail / audit)
 
-How to use
-  - Edit the two staging views in STAGING_SQL so the column names match your notebook outputs.
-    Everything after staging uses only the standard names.
-  - Run section by section in the notebook (each step is its own SQL string), and run the
-    VALIDATION checks before trusting the next step.
+How to use (notebook, one cell per step)
+  1. wo = load_work_orders(edw_alchemy_engine, "202609")   # runs the EDW query, or reads the cached parquet
+  2. con = duckdb.connect(); con.register("wo_raw", wo)
+  3. con.execute(STAGING_SQL); validate_staging(con)       # look at the checks before going on
+  4. build(con, run_staging=False); validate(con)
+  5. export(con)
+  Everything after staging uses only the standard column names.
 
 Nothing here is validated against real data yet. Parameters marked TODO need a business decision.
 """
 
+import os
 import duckdb
+import pandas as pd
 
 # ----------------------------------------------------------------------------------------------
 # PARAMETERS
@@ -34,12 +38,81 @@ PARAMS = {
     "outlier_iqr_k": 1.5,          # Tukey fence multiplier
 }
 
-TICKETS_PARQUET = r"C:\Users\UMUE\Documents\Periodic testing S4eX behavior analysis\September_ticket_sample.parquet"
+STUDY_DIR = r"C:\Users\UMUE\Documents\Periodic testing S4eX behavior analysis"
 METER_HIST_PARQUET = r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\METER_EFFECTIVEDATE_CHANGE.parquet"
 LOCATION_PARQUET = r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\df_location.parquet"
+ALLTOWN_PARQUET = r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\ALLTown.parquet"
 HARDWARE_PARQUET = r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\hw_asset.parquet"
 S4E_MODEL_PATTERN = "%s4e%"   # wildcard on lower(hardware_model) that identifies S4E meters
 OUT_DIR = r"C:\Users\UMUE\Documents\Periodic testing S4eX behavior analysis\tableau"
+
+
+# ----------------------------------------------------------------------------------------------
+# STEP 0a. WORK ORDER EXTRACT (EDW) - the foundation; the parquet is only a cache of this
+#   Same order query as study_3_techs.ipynb (cte). The lat/long fallback CTEs, LAG() and
+#   distance/minute columns were moved downstream: coordinates now come from df_location by
+#   esi_loc, and sequencing/distances are computed in DuckDB with one ordering rule (arrival).
+#   That also makes the EDW query lighter.
+# ----------------------------------------------------------------------------------------------
+WORK_ORDER_SQL = """
+SELECT DISTINCT
+    a.ONCOR_CIS_ORD_NUM,
+    CASE WHEN c.INCOMP_REASON IS NOT NULL THEN 1 ELSE 0 END AS IS_INCOMPLETE,
+    a.ACCT_PREM1 AS ESI_LOC,
+    TRIM(a.MTR_NO) || TRIM(a.MFG_CODE) AS METERNO,
+    a.NR_OF_METERS,
+    COALESCE(pers.FNAME, pers2.FNAME) AS FNAME,
+    COALESCE(pers.LNAME, pers2.LNAME) AS LNAME,
+    COALESCE(UPPER(SUBSTR(c.PERSONNEL_ID_1, 1, 4)), pers.EMP_NUM, pers2.EMP_NUM) AS EMP_NUM,
+    a.CCB_WR_NO,
+    a.CCB_FR_NO,
+    a.SERV_CENTER_C,
+    a.EXEC_CODE,
+    UPPER(TRIM(a.ADDR_TOWN)) AS CITY,
+    UPPER(TRIM(a.ADDR_STR_NM)) AS ADDRESS,
+    a.ADDR_ZIP || '-' || a.PLUS_4 AS ZIP,
+    c.U_COMPLETE_DATE,
+    TO_TIMESTAMP(TO_CHAR(a.CREATE_DATE) || LPAD(TO_CHAR(a.CREATE_TIME), 6, '0'), 'YYYYMMDDHH24MISS') AS CREATE_DATETIME,
+    TO_TIMESTAMP(TO_CHAR(c.U_ACCEPT_DATE) || LPAD(TO_CHAR(c.U_ACCEPT_TIME), 6, '0'), 'YYYYMMDDHH24MISS') AS ACCEPT_DATETIME,
+    CASE WHEN c.U_ARRIVE_TIME IS NOT NULL
+         THEN TO_TIMESTAMP(TO_CHAR(c.U_ARRIVE_DATE) || LPAD(TO_CHAR(c.U_ARRIVE_TIME), 6, '0'), 'YYYYMMDDHH24MISS')
+    END AS ARRIVE_DATETIME,
+    TO_TIMESTAMP(TO_CHAR(c.U_COMPLETE_DATE) || LPAD(TO_CHAR(c.U_COMPLETE_TIME), 6, '0'), 'YYYYMMDDHH24MISS') AS COMPLETE_DATETIME,
+    b.TYCOD,
+    b.TYP_ENG,
+    a.REMARKS,
+    c.INCOMP_REASON,
+    c.INCOMP_REMARKS
+FROM CADPROD.ORDER_INFO a
+JOIN CADPROD.AGENCY_EVENT b     ON a.ONCOR_CIS_ORD_NUM = b.ONCOR_CIS_ORD_NUM
+JOIN CADPROD.ORDER_COMPLETION c ON a.ONCOR_CIS_ORD_NUM = c.ONCOR_CIS_ORD_NUM
+LEFT JOIN CADPROD.PERSL pers    ON SUBSTR(LOWER(c.PERSONNEL_ID_1), 1, 4) = LOWER(pers.USR_ID)
+LEFT JOIN CADPROD.PERSL pers2   ON LOWER(TRIM(c.PERSONNEL_ID_1)) = LOWER(TRIM(pers2.USR_ID))
+WHERE SUBSTR(c.U_COMPLETE_DATE, 1, 6) = :yyyymm
+"""
+
+
+def load_work_orders(engine=None, yyyymm="202609", refresh=False, cache_dir=STUDY_DIR):
+    """Return the month's work orders. Reads the cached parquet if it exists, unless
+    refresh=True (or there is no cache), in which case it runs WORK_ORDER_SQL on EDW
+    and saves the result as the new cache."""
+    cache = os.path.join(cache_dir, f"work_orders_{yyyymm}.parquet")
+    if os.path.exists(cache) and not refresh:
+        print(f"reading cache {cache}")
+        return pd.read_parquet(cache)
+    if engine is None:
+        raise ValueError("No cache found; pass the EDW engine to run the query.")
+    from sqlalchemy import text
+    with engine.connect() as conn:
+        df = pd.read_sql(text(WORK_ORDER_SQL), conn, params={"yyyymm": yyyymm})
+    df.columns = [c.lower() for c in df.columns]
+    df = df.convert_dtypes()
+    for col in df.columns:
+        if df[col].dtype == "object":
+            df[col] = df[col].astype("string")
+    df.to_parquet(cache, engine="pyarrow", compression="snappy", index=False)
+    print(f"saved {len(df):,} rows to {cache}")
+    return df
 
 
 def haversine(lat1, lon1, lat2, lon2):
@@ -65,10 +138,12 @@ WHERE latitude IS NOT NULL AND longitude IS NOT NULL
 GROUP BY esi_loc;
 
 -- S4E meter list from the hardware table, using the hardware_model wildcard.
+-- GROUP BY meterno guarantees one row per meter, so joining it can never duplicate tickets.
 CREATE OR REPLACE VIEW stg_s4e_list AS
-SELECT DISTINCT meterno, UPPER(hardware_model) AS hardware_model
+SELECT meterno, ANY_VALUE(UPPER(hardware_model)) AS hardware_model
 FROM read_parquet('{HARDWARE_PARQUET}')
-WHERE LOWER(hardware_model) LIKE '{S4E_MODEL_PATTERN}';
+WHERE LOWER(hardware_model) LIKE '{S4E_MODEL_PATTERN}'
+GROUP BY meterno;
 
 -- One row per work order. Adjust names to your extract (sept_wr_sample2 / smart_group).
 -- Coordinates come from df_location by esi_loc, not from the extract's ZIP/city fallbacks:
@@ -79,7 +154,11 @@ SELECT
     t.emp_num,
     t.fname || ' ' || t.lname          AS tech_name,
     t.serv_center_c,
-    t.ccb_wr_no                        AS wr_no,
+    -- ticket key: some orders have no CCB WR number (e.g. serv centers 512 and 999 showed
+    -- total_stops = 0 / inf backtrack rate), so fall back to the order number
+    COALESCE(CAST(t.ccb_wr_no AS VARCHAR), 'ORD' || CAST(t.oncor_cis_ord_num AS VARCHAR)) AS wr_no,
+    t.ccb_wr_no,
+    t.oncor_cis_ord_num,
     t.meterno,
     t.esi_loc,
     t.typ_eng,
@@ -91,9 +170,27 @@ SELECT
     t.complete_datetime,
     t.is_incomplete,
     CASE WHEN s.meterno IS NOT NULL THEN 1 ELSE 0 END AS is_s4e,   -- from hardware table
-    CAST(t.isRemovedonWR AS INT)       AS s4e_removed_on_wr,
-    CAST(t.isBatteryChange AS INT)     AS battery_change
-FROM read_parquet('{TICKETS_PARQUET}') t
+    -- removal-on-WR proxy from meter history: this meter at this ESI has a removal date equal
+    -- to the ticket's completion date (verify attribution on a few tickets)
+    CASE WHEN EXISTS (
+        SELECT 1 FROM read_parquet('{METER_HIST_PARQUET}') h
+        WHERE h.meterno = t.meterno AND h.esi_loc = t.esi_loc
+          AND CAST(h.meter_removal_date AS DATE) = CAST(t.complete_datetime AS DATE)
+    ) THEN 1 ELSE 0 END                AS s4e_removed_on_wr,
+    CASE WHEN EXISTS (
+        SELECT 1 FROM read_parquet('{METER_HIST_PARQUET}') h
+        WHERE h.meterno = t.meterno AND h.esi_loc = t.esi_loc
+          AND CAST(h.meter_removal_date AS DATE) > CAST(t.complete_datetime AS DATE)
+    ) THEN 1 ELSE 0 END                AS not_removed_on_wr,
+    -- your rule from sept_wr_sample2. Note: REMARKS is the order's instructions, so this
+    -- may mean "battery change requested" rather than "battery changed" (to confirm)
+    CASE WHEN UPPER(t.remarks) LIKE '%BATTERY%CHANGE%' OR UPPER(t.remarks) LIKE '%2044%'
+         THEN 1 ELSE 0 END             AS battery_change,
+    -- current status only (ALLTown today), not status on the work date
+    CASE WHEN EXISTS (SELECT 1 FROM read_parquet('{ALLTOWN_PARQUET}') c WHERE c.meterno = t.meterno)
+         THEN 1 ELSE 0 END             AS is_curr_active,
+    t.remarks
+FROM wo_raw t
 LEFT JOIN stg_location l ON l.esi_loc = t.esi_loc
 LEFT JOIN stg_s4e_list s ON s.meterno = t.meterno;
 
@@ -126,9 +223,21 @@ STAGING_CHECKS = {
                   (SELECT COUNT(DISTINCT meterno) FROM read_parquet('""" + METER_HIST_PARQUET + """')
                     WHERE meterno IN (SELECT meterno FROM stg_s4e_list)) s4e_in_history,
                   (SELECT COUNT(DISTINCT meterno) FROM stg_s4e_meters) s4e_with_coords""",
-    # hardware flag vs the extract's old isS4E flag, if you still have it; they should mostly agree
+    "orders with no CCB WR number, by service center":
+        "SELECT serv_center_c, COUNT(*) n FROM stg_tickets WHERE ccb_wr_no IS NULL GROUP BY 1 ORDER BY n DESC",
+    # exact duplicate rows in the raw extract (your df_backtracking showed rows in identical pairs)
+    "exact duplicate rows in wo_raw":
+        "SELECT COUNT(*) - (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM wo_raw)) AS extra_rows FROM wo_raw",
+    # how often the battery rule fires, and on which order types
+    "battery flag by order type":
+        "SELECT typ_eng, SUM(battery_change) battery, COUNT(*) n FROM stg_tickets GROUP BY 1 HAVING SUM(battery_change) > 0 ORDER BY battery DESC LIMIT 20",
     "S4E tickets by hardware flag":
         "SELECT is_s4e, COUNT(*) FROM stg_tickets GROUP BY 1",
+    # the PERSL joins or multi-meter orders can repeat a WR; decide how to handle before Step 1
+    "WRs with more than one row":
+        "SELECT wr_no, COUNT(*) n, COUNT(DISTINCT meterno) meters, COUNT(DISTINCT emp_num) techs FROM stg_tickets GROUP BY 1 HAVING COUNT(*) > 1 ORDER BY n DESC LIMIT 20",
+    "S4E removed on WR (proxy)":
+        "SELECT is_s4e, s4e_removed_on_wr, COUNT(*) n FROM stg_tickets GROUP BY ALL ORDER BY ALL",
     "one row per meter in hardware":
         "SELECT meterno, COUNT(*) n FROM read_parquet('" + HARDWARE_PARQUET + "') GROUP BY 1 HAVING COUNT(*) > 1 LIMIT 20",
 }
@@ -483,6 +592,7 @@ def export(con, out_dir=OUT_DIR):
 
 if __name__ == "__main__":
     con = duckdb.connect()
+    con.register("wo_raw", load_work_orders())   # cache only; pass your engine to refresh
     con.execute(STAGING_SQL)
     validate_staging(con)          # stop here and look before building the rest
     build(con, run_staging=False)
