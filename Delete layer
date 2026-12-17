@@ -1,29 +1,449 @@
--- Open work request check: discovery queries (run on ODSPRD)
--- Goal: find the open "Manual Work Request Verify Meter Data Request" on 200466739LG's premise,
--- WR 08441789979127, ESI ID 10443720005198761, created 12-15-2026 09:47, status Being Worked.
--- Note: ESI ID = '1044372' || ACCT_PREM1 (0005198761) for this meter.
+"""
+S4E Meter Removal Behavior Study - Tableau dataset builder (Phase 1-4 draft)
+Project Ranger | v0.1 draft, 2026-12-17
 
--- 1. Columns of the work request view the NCM / Self Checks scripts use
-SELECT column_name, data_type, data_length
-FROM   all_tab_columns
-WHERE  owner = 'RPTUSER' AND table_name = 'OPS_FR_WR_VW'
-ORDER  BY column_id;
+Builds six tables for the employee -> employee detail -> day -> day detail drill-down:
 
--- 2. Today's real example. If WR_ID is not the column name, use the one from query 1.
-SELECT *
-FROM   rptuser.ops_fr_wr_vw
-WHERE  TRIM(wr_id) = '08441789979127';
+  1. tech_summary      one row per technician for the period (employee list + detail card + outlier flags)
+  2. tech_day          one row per technician per work day (day list + day detail card)
+  3. ticket            one row per work order (base fact; also feeds Gantt tooltips)
+  4. timeline          one row per segment (Between / Onsite) per ticket (Gantt chart)
+  5. map_points        tickets + nearby S4E meters in one table (route map with S4E dots)
+  6. nearby_s4e        one row per (technician, day, encountered S4E meter) (detail / audit)
 
--- 3. If query 2 finds nothing, look for other work request tables/views
-SELECT owner, object_name, object_type
-FROM   all_objects
-WHERE  object_type IN ('TABLE', 'VIEW')
-AND   (object_name LIKE '%WR%' OR object_name LIKE '%WORK%REQ%')
-AND    owner IN ('RPTUSER', 'CISADM')
-ORDER  BY owner, object_name;
+How to use
+  - Edit the two staging views in STAGING_SQL so the column names match your notebook outputs.
+    Everything after staging uses only the standard names.
+  - Run section by section in the notebook (each step is its own SQL string), and run the
+    VALIDATION checks before trusting the next step.
 
--- 4. Which statuses and request types exist (open vs closed). Swap in real column names.
-SELECT wr_status, COUNT(*)
-FROM   rptuser.ops_fr_wr_vw
-GROUP  BY wr_status
-ORDER  BY 2 DESC;
+Nothing here is validated against real data yet. Parameters marked TODO need a business decision.
+"""
+
+import duckdb
+
+# ----------------------------------------------------------------------------------------------
+# PARAMETERS
+# ----------------------------------------------------------------------------------------------
+PARAMS = {
+    "nearby_radius_miles": 0.25,   # TODO decide: what counts as "near" a ticket
+    "nearby_cap_per_ticket": 10,   # cap of encountered S4Es per ticket (40 min per change)
+    "backtrack_radius_miles": 1.0, # matches existing backtracking method
+    "outlier_min_days": 5,         # techs with fewer days are "Insufficient data", not outliers
+    "outlier_min_tickets": 40,
+    "outlier_iqr_k": 1.5,          # Tukey fence multiplier
+}
+
+TICKETS_PARQUET = r"C:\Users\UMUE\Documents\Periodic testing S4eX behavior analysis\September_ticket_sample.parquet"
+METER_HIST_PARQUET = r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\METER_EFFECTIVEDATE_CHANGE.parquet"
+LOCATION_PARQUET = r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\df_location.parquet"
+OUT_DIR = r"C:\Users\UMUE\Documents\Periodic testing S4eX behavior analysis\tableau"
+
+
+def haversine(lat1, lon1, lat2, lon2):
+    """SQL expression: straight-line miles between two points.
+    The CASE matters: LEAST() ignores NULLs in DuckDB, so without it a missing previous
+    point (first stop of the day) returns half the earth's circumference instead of NULL."""
+    return f"""(CASE WHEN {lat1} IS NULL OR {lon1} IS NULL OR {lat2} IS NULL OR {lon2} IS NULL THEN NULL
+        ELSE 3958.7613 * 2 * ASIN(SQRT(LEAST(1,
+        POWER(SIN(RADIANS({lat2} - {lat1}) / 2), 2)
+        + COS(RADIANS({lat1})) * COS(RADIANS({lat2}))
+        * POWER(SIN(RADIANS({lon2} - {lon1}) / 2), 2)))) END)"""
+
+
+# ----------------------------------------------------------------------------------------------
+# STEP 0. STAGING - the only place that should know your source column names
+# ----------------------------------------------------------------------------------------------
+STAGING_SQL = f"""
+-- One row per work order. Adjust names to your extract (sept_wr_sample2 / smart_group).
+CREATE OR REPLACE VIEW stg_tickets AS
+SELECT
+    emp_num,
+    fname || ' ' || lname            AS tech_name,
+    serv_center_c,
+    ccb_wr_no                        AS wr_no,
+    meterno,
+    esi_loc,
+    typ_eng,
+    latitude,
+    longitude,
+    -- TODO add to the extract: which source the coordinates came from.
+    -- Your SQL falls back to ZIP+4 / ZIP5 / city medians; those must NOT be used for the
+    -- nearby-S4E search or the map will invent encounters around ZIP centroids.
+    -- e.g. CASE WHEN b.latitude IS NOT NULL THEN 'ESI' WHEN lo.median_zip_lat IS NOT NULL THEN 'ZIP9'
+    --           WHEN sho.median_zip_lat IS NOT NULL THEN 'ZIP5' ELSE 'CITY' END AS coord_source
+    'ESI'                            AS coord_source,
+    accept_datetime,
+    arrive_datetime,
+    complete_datetime,
+    is_incomplete,
+    CAST(isS4E AS INT)               AS is_s4e,
+    CAST(isRemovedonWR AS INT)       AS s4e_removed_on_wr,
+    CAST(isBatteryChange AS INT)     AS battery_change
+FROM read_parquet('{TICKETS_PARQUET}');
+
+-- S4E meters with the dates they were in the field (NOT current status).
+-- TODO replace the S4E filter with your hardware lookup (asset table / typ code).
+CREATE OR REPLACE VIEW stg_s4e_meters AS
+SELECT
+    h.meterno,
+    h.esi_loc,
+    l.latitude,
+    l.longitude,
+    CAST(h.installation_date AS DATE) AS install_date,
+    -- 3001-01-01 = still installed
+    CAST(h.meter_removal_date AS DATE) AS removal_date
+FROM read_parquet('{METER_HIST_PARQUET}') h
+JOIN read_parquet('{LOCATION_PARQUET}') l USING (esi_loc)
+WHERE l.latitude IS NOT NULL
+  AND l.longitude IS NOT NULL
+  AND h.meterno IN (SELECT meterno FROM s4e_meter_list);  -- TODO: build s4e_meter_list from asset/hardware
+"""
+
+# ----------------------------------------------------------------------------------------------
+# STEP 1. TICKET FACT  (one row per work order, ordered the same way everywhere)
+# ----------------------------------------------------------------------------------------------
+TICKET_SQL = f"""
+CREATE OR REPLACE TABLE ticket AS
+WITH base AS (
+    SELECT *,
+        CAST(COALESCE(arrive_datetime, complete_datetime) AS DATE) AS work_date,
+        -- one ordering rule for Gantt, map, backtracking and nearby attribution
+        ROW_NUMBER() OVER (
+            PARTITION BY emp_num, CAST(COALESCE(arrive_datetime, complete_datetime) AS DATE)
+            ORDER BY arrive_datetime NULLS LAST, complete_datetime, wr_no
+        ) AS stop_seq
+    FROM stg_tickets
+),
+lagged AS (
+    SELECT *,
+        LAG(complete_datetime) OVER w AS prev_complete_datetime,
+        LAG(latitude)          OVER w AS prev_latitude,
+        LAG(longitude)         OVER w AS prev_longitude
+    FROM base
+    WINDOW w AS (PARTITION BY emp_num, work_date ORDER BY stop_seq)
+)
+SELECT *,
+    DATE_DIFF('second', arrive_datetime, complete_datetime) / 60.0           AS onsite_min,
+    DATE_DIFF('second', prev_complete_datetime, arrive_datetime) / 60.0      AS between_min,
+    {haversine('prev_latitude', 'prev_longitude', 'latitude', 'longitude')}  AS miles_from_prev,
+    -- data-quality flags (keep rows, flag them; decide exclusions explicitly)
+    CASE WHEN arrive_datetime IS NULL THEN 'No arrival'
+         WHEN complete_datetime < arrive_datetime THEN 'Negative onsite'
+         WHEN DATE_DIFF('minute', arrive_datetime, complete_datetime) > 480 THEN 'Onsite > 8h'
+         ELSE 'OK' END AS dq_time_flag,
+    s4e_removed_on_wr = 0 AND is_s4e = 1                                     AS s4e_not_removed_on_wr
+FROM lagged;
+"""
+
+# ----------------------------------------------------------------------------------------------
+# STEP 2. BACKTRACKING (SQL version of the documented method, to cross-check df_backtracking)
+#   Stop j returns to earlier stop i when dist(i,j) <= R and some stop k between them has
+#   dist(i,k) > R. returned_to = the most recent such i (search backward).
+# ----------------------------------------------------------------------------------------------
+BACKTRACK_SQL = f"""
+CREATE OR REPLACE TABLE backtrack AS
+WITH pts AS (
+    SELECT emp_num, work_date, stop_seq, wr_no, latitude, longitude, arrive_datetime, miles_from_prev
+    FROM ticket WHERE coord_source = 'ESI'
+),
+pairs AS (
+    SELECT j.emp_num, j.work_date, j.stop_seq AS seq_j, j.wr_no AS wr_j,
+           i.stop_seq AS seq_i, i.wr_no AS wr_i,
+           {haversine('i.latitude', 'i.longitude', 'j.latitude', 'j.longitude')} AS return_distance_miles,
+           DATE_DIFF('second', i.arrive_datetime, j.arrive_datetime) / 60.0 AS return_gap_minutes
+    FROM pts j
+    JOIN pts i ON i.emp_num = j.emp_num AND i.work_date = j.work_date AND i.stop_seq < j.stop_seq - 1
+    WHERE {haversine('i.latitude', 'i.longitude', 'j.latitude', 'j.longitude')} <= {PARAMS['backtrack_radius_miles']}
+      AND EXISTS (
+          SELECT 1 FROM pts k
+          WHERE k.emp_num = j.emp_num AND k.work_date = j.work_date
+            AND k.stop_seq > i.stop_seq AND k.stop_seq < j.stop_seq
+            AND {haversine('i.latitude', 'i.longitude', 'k.latitude', 'k.longitude')} > {PARAMS['backtrack_radius_miles']})
+),
+latest AS (
+    SELECT * FROM pairs
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY emp_num, work_date, seq_j ORDER BY seq_i DESC) = 1
+)
+SELECT l.emp_num, l.work_date, l.seq_j AS stop_seq, l.wr_i AS returned_to_wr,
+       l.return_distance_miles, l.return_gap_minutes,
+       (SELECT SUM(p.miles_from_prev) FROM pts p
+         WHERE p.emp_num = l.emp_num AND p.work_date = l.work_date
+           AND p.stop_seq > l.seq_i AND p.stop_seq <= l.seq_j) AS return_trip_miles
+FROM latest l;
+
+CREATE OR REPLACE TABLE ticket AS
+SELECT t.*,
+       CASE WHEN b.stop_seq IS NOT NULL THEN 1 ELSE 0 END AS backtrack_flag,
+       b.returned_to_wr, b.return_distance_miles, b.return_gap_minutes, b.return_trip_miles
+FROM ticket t
+LEFT JOIN backtrack b USING (emp_num, work_date, stop_seq);
+"""
+
+# ----------------------------------------------------------------------------------------------
+# STEP 3. NEARBY ("ENCOUNTERED") S4E METERS
+#   a) candidates: S4E meters that were in the field on the work date, within radius of a ticket
+#   b) cap: each ticket offers at most N meters, nearest first (its own meter always first)
+#   c) dedupe: a meter counts once per tech-day, credited to the first stop that offered it
+# ----------------------------------------------------------------------------------------------
+NEARBY_SQL = f"""
+CREATE OR REPLACE TABLE nearby_candidates AS
+WITH t AS (
+    SELECT emp_num, work_date, stop_seq, wr_no, meterno AS ticket_meterno, latitude, longitude
+    FROM ticket
+    WHERE coord_source = 'ESI' AND latitude IS NOT NULL
+),
+-- cheap bounding-box prefilter (~0.0037 deg lat per 0.25 mi); exact distance after
+bbox AS (
+    SELECT t.*, m.meterno AS s4e_meterno, m.esi_loc AS s4e_esi_loc,
+           m.latitude AS s4e_lat, m.longitude AS s4e_lon
+    FROM t
+    JOIN stg_s4e_meters m
+      ON m.latitude  BETWEEN t.latitude  - {PARAMS['nearby_radius_miles']} / 69.0
+                         AND t.latitude  + {PARAMS['nearby_radius_miles']} / 69.0
+     AND m.longitude BETWEEN t.longitude - {PARAMS['nearby_radius_miles']} / 55.0
+                         AND t.longitude + {PARAMS['nearby_radius_miles']} / 55.0
+     -- in the field that day (removal on the day still counts: it was there when the tech arrived)
+     AND m.install_date <= t.work_date
+     AND m.removal_date >= t.work_date
+)
+SELECT *, {haversine('latitude', 'longitude', 's4e_lat', 's4e_lon')} AS dist_miles
+FROM bbox
+WHERE {haversine('latitude', 'longitude', 's4e_lat', 's4e_lon')} <= {PARAMS['nearby_radius_miles']}
+   OR s4e_meterno = ticket_meterno;
+
+CREATE OR REPLACE TABLE nearby_s4e AS
+WITH capped AS (
+    SELECT * FROM nearby_candidates
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY emp_num, work_date, stop_seq
+        ORDER BY (s4e_meterno = ticket_meterno) DESC, dist_miles, s4e_meterno
+    ) <= {PARAMS['nearby_cap_per_ticket']}
+),
+first_offer AS (
+    SELECT * FROM capped
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY emp_num, work_date, s4e_meterno ORDER BY stop_seq, dist_miles
+    ) = 1
+),
+worked AS (   -- S4E meters this tech actually touched that day
+    SELECT emp_num, work_date, meterno,
+           MAX(s4e_removed_on_wr) AS changed, MAX(battery_change) AS battery
+    FROM ticket WHERE is_s4e = 1
+    GROUP BY ALL
+)
+SELECT f.emp_num, f.work_date,
+       f.stop_seq AS credited_stop_seq, f.wr_no AS credited_wr_no,
+       f.s4e_meterno, f.s4e_esi_loc, f.s4e_lat, f.s4e_lon, f.dist_miles,
+       COALESCE(w.changed, 0) AS changed_by_tech,
+       COALESCE(w.battery, 0) AS battery_by_tech,
+       CASE WHEN w.changed = 1 THEN 'Changed'
+            WHEN w.battery = 1 THEN 'Battery only'
+            WHEN w.meterno IS NOT NULL THEN 'Worked, not changed'
+            ELSE 'Nearby, not worked' END AS s4e_outcome
+FROM first_offer f
+LEFT JOIN worked w ON w.emp_num = f.emp_num AND w.work_date = f.work_date AND w.meterno = f.s4e_meterno;
+
+-- per-ticket count of newly encountered meters (sums to the day total with no double counting)
+CREATE OR REPLACE TABLE ticket AS
+SELECT t.*, COALESCE(n.s4e_encountered_new, 0) AS s4e_encountered_new
+FROM ticket t
+LEFT JOIN (SELECT emp_num, work_date, credited_stop_seq AS stop_seq, COUNT(*) AS s4e_encountered_new
+           FROM nearby_s4e GROUP BY ALL) n
+USING (emp_num, work_date, stop_seq);
+"""
+
+# ----------------------------------------------------------------------------------------------
+# STEP 4. TECH-DAY  (aggregate tickets and encounters separately, then join at the same grain)
+# ----------------------------------------------------------------------------------------------
+TECH_DAY_SQL = """
+CREATE OR REPLACE TABLE tech_day AS
+WITH t AS (
+    SELECT emp_num, work_date,
+        ANY_VALUE(tech_name)                       AS tech_name,
+        MODE(serv_center_c)                        AS serv_center_c,
+        COUNT(DISTINCT wr_no)                      AS total_wr,
+        SUM(is_s4e)                                AS s4e_worked,
+        SUM(CASE WHEN is_s4e = 1 THEN s4e_removed_on_wr END) AS s4e_meter_changes,
+        SUM(CASE WHEN is_s4e = 1 AND s4e_removed_on_wr = 0 THEN battery_change END) AS s4e_battery_changes,
+        MEDIAN(onsite_min)                         AS median_onsite_min,   -- ticket grain
+        SUM(onsite_min)                            AS total_onsite_min,
+        SUM(between_min)                           AS total_between_min,
+        MEDIAN(between_min)                        AS median_between_min,
+        MEDIAN(miles_from_prev)                    AS median_miles_between,
+        SUM(miles_from_prev)                       AS total_miles_straight_line,
+        SUM(backtrack_flag)                        AS backtracks,
+        SUM(CASE WHEN backtrack_flag = 1 THEN return_gap_minutes END) AS backtrack_minutes,
+        SUM(CASE WHEN backtrack_flag = 1 THEN return_trip_miles END)  AS backtrack_miles,
+        MIN(arrive_datetime)                       AS first_arrival,
+        MAX(complete_datetime)                     AS last_completion,
+        SUM(CASE WHEN dq_time_flag <> 'OK' THEN 1 ELSE 0 END) AS dq_time_issues,
+        SUM(CASE WHEN coord_source <> 'ESI' THEN 1 ELSE 0 END) AS dq_fallback_coords
+    FROM ticket
+    GROUP BY emp_num, work_date
+),
+n AS (
+    SELECT emp_num, work_date,
+        COUNT(*)                                   AS s4e_encountered,
+        SUM(changed_by_tech)                       AS s4e_encountered_changed,
+        SUM(CASE WHEN s4e_outcome <> 'Changed' THEN 1 ELSE 0 END) AS s4e_missed_not_changed,
+        SUM(CASE WHEN s4e_outcome = 'Nearby, not worked' THEN 1 ELSE 0 END) AS s4e_missed_not_worked
+    FROM nearby_s4e
+    GROUP BY emp_num, work_date
+)
+SELECT t.*,
+    COALESCE(n.s4e_encountered, 0)        AS s4e_encountered,
+    COALESCE(n.s4e_missed_not_worked, 0)  AS s4e_missed_not_worked,   -- matches mockup: encountered - worked
+    COALESCE(n.s4e_missed_not_changed, 0) AS s4e_missed_not_changed,  -- stricter: battery-only counts as missed
+    -- TODO "S4E rate" definition pending; placeholder = changes / encountered
+    s4e_meter_changes / NULLIF(n.s4e_encountered, 0) AS s4e_capture_rate
+FROM t LEFT JOIN n USING (emp_num, work_date);
+"""
+
+# ----------------------------------------------------------------------------------------------
+# STEP 5. TECH SUMMARY + OUTLIER FLAGS
+#   Rates and medians are recomputed from tickets (never averages of daily averages).
+#   Outliers use per-day / per-ticket normalized metrics and Tukey IQR fences.
+# ----------------------------------------------------------------------------------------------
+TECH_SUMMARY_SQL = f"""
+CREATE OR REPLACE TABLE tech_summary AS
+WITH tk AS (
+    SELECT emp_num,
+        MEDIAN(onsite_min)       AS median_onsite_min,
+        MEDIAN(between_min)      AS median_between_min,
+        MEDIAN(miles_from_prev)  AS median_miles_between
+    FROM ticket GROUP BY emp_num
+),
+d AS (
+    SELECT emp_num,
+        ANY_VALUE(tech_name)          AS tech_name,
+        MODE(serv_center_c)           AS primary_serv_center,
+        COUNT(*)                      AS days_worked,
+        SUM(total_wr)                 AS total_wr,
+        SUM(s4e_worked)               AS s4e_worked,
+        SUM(s4e_meter_changes)        AS s4e_meter_changes,
+        SUM(s4e_battery_changes)      AS s4e_battery_changes,
+        SUM(s4e_encountered)          AS s4e_encountered,
+        SUM(s4e_missed_not_worked)    AS s4e_missed_not_worked,
+        SUM(backtracks)               AS backtracks,
+        SUM(total_onsite_min)         AS total_onsite_min
+    FROM tech_day GROUP BY emp_num
+),
+m AS (
+    SELECT d.*, tk.median_onsite_min, tk.median_between_min, tk.median_miles_between,
+        s4e_meter_changes / NULLIF(s4e_encountered, 0) AS s4e_capture_rate,
+        s4e_worked / NULLIF(total_wr, 0)               AS s4e_share_of_wr,
+        total_wr / days_worked                         AS wr_per_day,
+        s4e_meter_changes / days_worked                AS changes_per_day,
+        s4e_battery_changes / days_worked              AS battery_per_day,
+        backtracks / NULLIF(total_wr, 0)               AS backtrack_rate,
+        (days_worked >= {PARAMS['outlier_min_days']} AND total_wr >= {PARAMS['outlier_min_tickets']}) AS eligible
+    FROM d JOIN tk USING (emp_num)
+),
+long AS (
+    UNPIVOT m ON changes_per_day, battery_per_day, backtrack_rate, median_onsite_min,
+                 median_between_min, median_miles_between, s4e_capture_rate, wr_per_day
+    INTO NAME metric VALUE val
+),
+fences AS (   -- peer group = all eligible techs; swap in PARTITION BY district later if needed
+    SELECT metric,
+        QUANTILE_CONT(val, 0.25) AS q1, QUANTILE_CONT(val, 0.75) AS q3
+    FROM long WHERE eligible GROUP BY metric
+),
+flags AS (
+    SELECT l.emp_num, l.metric,
+        CASE WHEN NOT l.eligible THEN 'Insufficient data'
+             WHEN l.val > f.q3 + {PARAMS['outlier_iqr_k']} * (f.q3 - f.q1) THEN 'High'
+             WHEN l.val < f.q1 - {PARAMS['outlier_iqr_k']} * (f.q3 - f.q1) THEN 'Low'
+             ELSE 'Typical' END AS flag
+    FROM long l JOIN fences f USING (metric)
+)
+SELECT m.*,
+    p.* EXCLUDE (emp_num),
+    (SELECT COUNT(*) FROM flags x WHERE x.emp_num = m.emp_num AND x.flag IN ('High','Low')) AS outlier_metric_count
+FROM m
+LEFT JOIN (PIVOT flags ON metric USING ANY_VALUE(flag) GROUP BY emp_num) p USING (emp_num);
+"""
+
+# ----------------------------------------------------------------------------------------------
+# STEP 6. GANTT TIMELINE + MAP POINTS
+# ----------------------------------------------------------------------------------------------
+VIZ_SQL = """
+CREATE OR REPLACE TABLE timeline AS
+SELECT emp_num, work_date, stop_seq, wr_no, 'Between' AS segment,
+       prev_complete_datetime AS seg_start, arrive_datetime AS seg_end, between_min AS seg_minutes,
+       backtrack_flag
+FROM ticket WHERE prev_complete_datetime IS NOT NULL AND arrive_datetime IS NOT NULL
+UNION ALL
+SELECT emp_num, work_date, stop_seq, wr_no, 'Onsite',
+       arrive_datetime, complete_datetime, onsite_min, backtrack_flag
+FROM ticket WHERE arrive_datetime IS NOT NULL;
+
+CREATE OR REPLACE TABLE map_points AS
+SELECT emp_num, work_date, 'Ticket' AS point_type, stop_seq AS path_order, stop_seq AS credited_stop_seq,
+       wr_no, meterno, latitude, longitude, is_s4e, s4e_removed_on_wr, backtrack_flag,
+       NULL AS s4e_outcome, coord_source
+FROM ticket
+UNION ALL
+SELECT emp_num, work_date, 'Nearby S4E', NULL, credited_stop_seq,
+       credited_wr_no, s4e_meterno, s4e_lat, s4e_lon, 1, changed_by_tech, 0,
+       s4e_outcome, 'ESI'
+FROM nearby_s4e;
+"""
+
+# ----------------------------------------------------------------------------------------------
+# VALIDATION - run after each step; every query should return zero rows unless noted
+# ----------------------------------------------------------------------------------------------
+VALIDATION = {
+    "dup_wr (ticket grain)":
+        "SELECT wr_no, COUNT(*) n FROM stg_tickets GROUP BY 1 HAVING COUNT(*) > 1",
+    "time issues (review, not zero)":
+        "SELECT dq_time_flag, COUNT(*) FROM ticket GROUP BY 1",
+    "coord source mix (review)":
+        "SELECT coord_source, COUNT(*) FROM ticket GROUP BY 1",
+    "meter counted twice in a tech-day":
+        "SELECT emp_num, work_date, s4e_meterno FROM nearby_s4e GROUP BY ALL HAVING COUNT(*) > 1",
+    "ticket offers more than cap":
+        f"SELECT emp_num, work_date, credited_stop_seq FROM nearby_s4e GROUP BY ALL HAVING COUNT(*) > {PARAMS['nearby_cap_per_ticket']}",
+    "ticket new-encounter sum != day total":
+        """SELECT d.emp_num, d.work_date FROM tech_day d
+           JOIN (SELECT emp_num, work_date, SUM(s4e_encountered_new) s FROM ticket GROUP BY ALL) t USING (emp_num, work_date)
+           WHERE d.s4e_encountered <> t.s""",
+    "tech totals != sum of ticket rows":
+        """SELECT s.emp_num FROM tech_summary s
+           JOIN (SELECT emp_num, COUNT(DISTINCT wr_no) n FROM ticket GROUP BY 1) t USING (emp_num)
+           WHERE s.total_wr <> t.n""",
+}
+
+
+def build(con: duckdb.DuckDBPyConnection, run_staging: bool = True):
+    steps = ([("staging", STAGING_SQL)] if run_staging else []) + [
+        ("ticket", TICKET_SQL), ("backtrack", BACKTRACK_SQL), ("nearby", NEARBY_SQL),
+        ("tech_day", TECH_DAY_SQL), ("tech_summary", TECH_SUMMARY_SQL), ("viz", VIZ_SQL)]
+    for name, sql in steps:
+        con.execute(sql)
+        print(f"built {name}")
+
+
+def validate(con):
+    for name, sql in VALIDATION.items():
+        df = con.execute(sql).df()
+        print(f"--- {name}: {len(df)} rows")
+        if len(df):
+            print(df.head(10).to_string(index=False))
+
+
+def export(con, out_dir=OUT_DIR):
+    import os
+    os.makedirs(out_dir, exist_ok=True)
+    for t in ["tech_summary", "tech_day", "ticket", "timeline", "map_points", "nearby_s4e"]:
+        path = os.path.join(out_dir, f"{t}.csv")
+        con.execute(f"COPY {t} TO '{path}' (HEADER, DELIMITER ',')")
+        print("wrote", path)
+
+
+if __name__ == "__main__":
+    con = duckdb.connect()
+    build(con)
+    validate(con)
+    export(con)
