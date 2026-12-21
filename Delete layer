@@ -1,4 +1,13 @@
-IF SUM(IIF([Flag]='High',1,0)) > 0 AND SUM(IIF([Flag]='Low',1,0)) > 0 THEN 'High and Low'
-ELSEIF SUM(IIF([Flag]='High',1,0)) > 0 THEN 'High'
-ELSEIF SUM(IIF([Flag]='Low',1,0)) > 0 THEN 'Low'
-ELSE 'Typical' END
+<Tech Name>   (<Emp Num>, <Primary Serv Center>)
+<Days Worked> days  |  <Total Wr> tickets  |  <Wr Per Day> per day
+
+S4E WORK
+Worked <S4E Worked>   Changed <S4E Meter Changes>   Battery <S4E Battery Changes>
+Encountered nearby <S4E Encountered>   Not worked <S4E Missed Not Worked>
+Capture rate <S4E Capture Rate>
+
+TIME AND ROUTE (field work only)
+Median onsite <Median Onsite Min> min   Median between <Median Between Min> min
+Median miles between <Median Miles Between>
+Backtracks <Backtracks> (<Backtrack Rate> of tickets)
+Quick-close tickets <Quick Close Wr>   Multi-day tickets <Multi Day Wr>
