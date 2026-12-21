@@ -1,13 +1,15 @@
-<Tech Name>   (<Emp Num>, <Primary Serv Center>)
-<Days Worked> days  |  <Total Wr> tickets  |  <Wr Per Day> per day
+<ATTR(Tech Name)>   (<ATTR(Emp Num)>, <ATTR(Primary Serv Center)>)
+<SUM(Days Worked)> days  |  <SUM(Total Wr)> tickets  |  <Wr Per Day> per day
 
 S4E WORK
-Worked <S4E Worked>   Changed <S4E Meter Changes>   Battery <S4E Battery Changes>
-Encountered nearby <S4E Encountered>   Not worked <S4E Missed Not Worked>
-Capture rate <S4E Capture Rate>
+Worked <SUM(S4E Worked)>   Changed <SUM(S4E Meter Changes)>   Battery <SUM(S4E Battery Changes)>
+Encountered nearby <SUM(S4E Encountered)>   Not worked <SUM(S4E Missed Not Worked)>
+Capture rate <SUM(S4E Capture Rate)>
 
 TIME AND ROUTE (field work only)
-Median onsite <Median Onsite Min> min   Median between <Median Between Min> min
-Median miles between <Median Miles Between>
-Backtracks <Backtracks> (<Backtrack Rate> of tickets)
-Quick-close tickets <Quick Close Wr>   Multi-day tickets <Multi Day Wr>
+Median onsite <SUM(Median Onsite Min)> min   Median between <SUM(Median Between Min)> min
+Median miles between <SUM(Median Miles Between)>
+Backtracks <SUM(Backtracks)> (<SUM(Backtrack Rate)> of tickets)
+Quick-close tickets <SUM(Quick Close Wr)>   Multi-day tickets <SUM(Multi Day Wr)>
+
+Outlier status: <AGG(Outlier Status)>
