@@ -1,10 +1,10 @@
-conn.execute("""
-SELECT ticket_type, COUNT(*) AS visits,
-       SUM(CASE WHEN CAST(arrive_datetime AS DATE) <> CAST(complete_datetime AS DATE) THEN 1 ELSE 0 END) AS arrive_other_day,
-       MAX(DATE_DIFF('minute', arrive_datetime, complete_datetime)) AS max_span_min,
-       typeof(ANY_VALUE(arrive_datetime)) AS arrive_type,
-       typeof(ANY_VALUE(work_date))       AS work_date_type
-FROM tickets
-WHERE ticket_type IN ('INSTALL UNDERGROUND', 'INSTALL CONDUCTOR', '10 DAY LETTER APPROVED')
-GROUP BY ticket_type
-""").df()
+CASE [Outlier Metric]
+WHEN 'Changes per day'      THEN [Changes Per Day Flag]
+WHEN 'Battery per day'      THEN [Battery Per Day Flag]
+WHEN 'Backtrack rate'       THEN [Backtrack Rate Flag]
+WHEN 'Median onsite min'    THEN [Median Onsite Min Flag]
+WHEN 'Median between min'   THEN [Median Between Min Flag]
+WHEN 'Median miles between' THEN [Median Miles Between Flag]
+WHEN 'S4E capture rate'     THEN [S4E Capture Rate Flag]
+WHEN 'WR per day'           THEN [Wr Per Day Flag]
+END
