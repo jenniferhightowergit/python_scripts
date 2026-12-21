@@ -1,10 +1,4 @@
-CASE [Outlier Metric]
-WHEN 'Changes per day'      THEN [Changes Per Day Flag]
-WHEN 'Battery per day'      THEN [Battery Per Day Flag]
-WHEN 'Backtrack rate'       THEN [Backtrack Rate Flag]
-WHEN 'Median onsite min'    THEN [Median Onsite Min Flag]
-WHEN 'Median between min'   THEN [Median Between Min Flag]
-WHEN 'Median miles between' THEN [Median Miles Between Flag]
-WHEN 'S4E capture rate'     THEN [S4E Capture Rate Flag]
-WHEN 'WR per day'           THEN [Wr Per Day Flag]
-END
+IF SUM(IIF([Flag]='High',1,0)) > 0 AND SUM(IIF([Flag]='Low',1,0)) > 0 THEN 'High and Low'
+ELSEIF SUM(IIF([Flag]='High',1,0)) > 0 THEN 'High'
+ELSEIF SUM(IIF([Flag]='Low',1,0)) > 0 THEN 'Low'
+ELSE 'Typical' END
