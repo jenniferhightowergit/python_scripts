@@ -1,24 +1,13 @@
-import duckdb
-
-df_hardware_file_path = r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\hw_asset.parquet"
-
-df_hardware = duckdb.sql(f"""
-    select hw.*
-    from read_parquet('{df_hardware_file_path}') hw
-    where trim(hw.meterno) in (select trim("METER/DEVICE") from original_file)
-""").df()
-
-df_hardware
-
-
 hardware_check = duckdb.sql("""
     select
         o."METER/DEVICE",
         hw.meterno,
         o.Form as list_form,
         hw.formno as hw_form,
-        hw.hardware_model,
-        hw.status
+        o.Voltage as list_volts,
+        hw.metrvolt as hw_volts,
+        hw.instrate,
+        hw.mfgtype
     from original_file o
     left join df_hardware hw on trim(hw.meterno) = trim(o."METER/DEVICE")
     where o."METER/DEVICE" is not null
@@ -27,11 +16,9 @@ hardware_check = duckdb.sql("""
 
 missing_hw = hardware_check[hardware_check["meterno"].isna()]
 
-print("Meters on the list:    ", original_file["METER/DEVICE"].str.strip().nunique())
-print("Found in hw_asset:     ", df_hardware["meterno"].str.strip().nunique())
-print("Missing from hw_asset: ", missing_hw["METER/DEVICE"].str.strip().nunique())
-print("Extra duplicate rows:  ", len(df_hardware) - df_hardware["meterno"].str.strip().nunique())
+print("Meters on the list:       ", original_file["METER/DEVICE"].str.strip().nunique())
+print("Found in hw_asset_V2:     ", df_hardware["meterno"].str.strip().nunique())
+print("Missing from hw_asset_V2: ", missing_hw["METER/DEVICE"].str.strip().nunique())
+print("Extra duplicate rows:     ", len(df_hardware) - df_hardware["meterno"].str.strip().nunique())
 
 hardware_check
-
-
