@@ -1,12 +1,169 @@
-SELECT BADGE_NBR, MTR_STATUS_FLG, MTR_TYPE_CD,
-       MFG_CD, MODEL_CD, RETIRE_DT, RETIRE_RSN_CD
-FROM CISADM.CI_MTR
-WHERE BADGE_NBR IN ('PASTE_METERS_HERE')
+# %% 1. SETTINGS - the only lines to change for a new list
+import os
+import duckdb
+import pandas as pd
 
-SELECT METERNO, STATUSCD_DESCR, ENDPOINTTYPE_DESCR,
-       METER_FORM, METER_CLASS, LASTBILLABLEREAD
-FROM CENTRALSERVICES.AMSMETERS_VW
-WHERE METERNO IN ('PASTE_METERS_HERE')
+INPUT_FILE = r"C:\Users\UMUE\Documents\MAPPING_TEMPLATE\2026.12.22_Freq DL List from December 2025-Confirmed Verizon Coverage.xlsx"
+METER_COLUMN = "METER/DEVICE"
+OUTPUT_FILE = r"C:\Users\UMUE\Documents\MAPPING_TEMPLATE\MAP_DATA_2026.12.22.xlsx"
 
+PARQUET_FOLDER = r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet"
+METER_TECH_FILE = r"C:\Users\UMUE\Documents\ForMapping\ALLTOWN_OP_AREA_CD_MSD_GROUP_METER_TECH.xlsx"
 
+# %% 2. POINT AT THE PARQUET FILES (nothing big is loaded into memory)
+conn = duckdb.connect()
 
+parquet_files = {
+    "oparea_esiloc": "OPSAREA_BY_ESILOC.parquet",
+    "hw_asset": "hw_asset.parquet",          # hardware, including older meters
+    "fw_hardware": "fw_hardware.parquet",    # volts
+    "all_mc": "METER_EFFECTIVEDATE_CHANGE.parquet",
+    "location": "df_location.parquet",
+    "alltown": "ALLTown.parquet",
+}
+for view_name, file_name in parquet_files.items():
+    file_path = os.path.join(PARQUET_FOLDER, file_name).replace("'", "''")
+    conn.execute(f"create or replace view {view_name} as select * from read_parquet('{file_path}')")
+
+mtr_tech = pd.read_excel(METER_TECH_FILE)
+
+# %% 3. LOAD THE LIST - keep only the meter number, one row per meter
+original_file = pd.read_excel(INPUT_FILE, dtype=str)
+original_file.columns = original_file.columns.str.strip()
+
+meter_list = original_file[[METER_COLUMN]].rename(columns={METER_COLUMN: "meterno"})
+meter_list["meterno"] = meter_list["meterno"].str.strip().str.upper()
+meter_list = meter_list[meter_list["meterno"].notna() & (meter_list["meterno"] != "")]
+meter_list = meter_list.drop_duplicates()
+
+# %% 4. BUILD THE MAP DATA
+# ALLTown is a backup for blanks. Its column names are checked first,
+# and any that do not exist are treated as blank.
+alltown_columns = {c.lower() for c in conn.execute("select * from alltown limit 0").df().columns}
+
+def alltown_col(*names):
+    for name in names:
+        if name in alltown_columns:
+            return f"nullif(trim(cast({name} as varchar)), '')"
+    return "cast(null as varchar)"
+
+combined = conn.execute(f"""
+with mc as (          -- most recent location for each meter
+    select upper(trim(meterno)) as meterno, esi_loc, status
+    from all_mc
+    where upper(trim(meterno)) in (select meterno from meter_list)
+    qualify row_number() over (
+        partition by upper(trim(meterno))
+        order by installation_date desc nulls last, meter_removal_date desc nulls last) = 1
+),
+hw as (               -- form and model
+    select upper(trim(meterno)) as meterno,
+           nullif(trim(cast(formno as varchar)), '') as formno, hardware_model
+    from hw_asset
+    where upper(trim(meterno)) in (select meterno from meter_list)
+    qualify row_number() over (
+        partition by upper(trim(meterno))
+        order by nullif(trim(cast(formno as varchar)), '') nulls last, hardware_model nulls last) = 1
+),
+fw as (               -- volts, and a backup for form
+    select upper(trim(meterno)) as meterno,
+           nullif(trim(cast(form as varchar)), '') as formno,
+           nullif(trim(cast(volt as varchar)), '') as volt
+    from fw_hardware
+    where upper(trim(meterno)) in (select meterno from meter_list)
+    qualify row_number() over (
+        partition by upper(trim(meterno)) order by volt nulls last, form nulls last) = 1
+),
+alt as (              -- instrument rated flag, plus backups
+    select upper(trim(meterno)) as meterno, instratd,
+           {alltown_col('formno', 'form')} as formno,
+           {alltown_col('mtrvolts', 'volt', 'volts')} as volt,
+           {alltown_col('address1', 'address_line_1')} as address,
+           {alltown_col('postal', 'zip')} as zip,
+           {alltown_col('city')} as city,
+           try_cast({alltown_col('prem_lattitude', 'prem_latitude', 'latitude')} as double) as latitude,
+           try_cast({alltown_col('prem_longitude', 'longitude')} as double) as longitude
+    from alltown
+    where upper(trim(meterno)) in (select meterno from meter_list)
+    qualify row_number() over (
+        partition by upper(trim(meterno)) order by meter_install_date desc nulls last) = 1
+),
+loc as (              -- address and coordinates
+    select esi_loc, address_line_1, zip, city, latitude, longitude
+    from location
+    where esi_loc in (select esi_loc from mc)
+    qualify row_number() over (
+        partition by esi_loc order by latitude nulls last, address_line_1) = 1
+),
+op as (               -- operations area
+    select esi_loc, upper(trim(op_area_cd)) as op_area_cd
+    from oparea_esiloc
+    where esi_loc in (select esi_loc from mc)
+    qualify row_number() over (partition by esi_loc order by op_area_cd nulls last) = 1
+),
+mt as (               -- meter tech group for each operations area
+    select upper(trim(OP_AREA_CD)) as op_area_cd, D_GROUP, DGROUP_NAME,
+           "METER TECH", METER_TECH_NAME, METER_TECH_MANAGER
+    from mtr_tech
+    qualify row_number() over (partition by upper(trim(OP_AREA_CD)) order by D_GROUP) = 1
+)
+select
+    m.meterno,
+    mc.esi_loc,
+    mc.status as meter_status,
+    hw.hardware_model,
+    ltrim(coalesce(hw.formno, fw.formno, alt.formno), '0') as formno,
+    coalesce(fw.volt, alt.volt) as mtrvolts,
+    coalesce(loc.address_line_1, alt.address) as address,
+    coalesce(loc.city, alt.city) as city,
+    coalesce(cast(loc.zip as varchar), alt.zip) as zip,
+    -- latitude and longitude always come from the same source
+    case when loc.latitude is not null and loc.longitude is not null
+         then loc.latitude else alt.latitude end as latitude,
+    case when loc.latitude is not null and loc.longitude is not null
+         then loc.longitude else alt.longitude end as longitude,
+    op.op_area_cd,
+    mt.D_GROUP,
+    mt.DGROUP_NAME,
+    mt."METER TECH",
+    mt.METER_TECH_NAME,
+    mt.METER_TECH_MANAGER,
+    alt.instratd,
+    hw.meterno is not null as in_hw_asset,
+    fw.meterno is not null as in_fw_hardware,
+    alt.meterno is not null as in_alltown
+from meter_list m
+left join mc  on mc.meterno = m.meterno
+left join hw  on hw.meterno = m.meterno
+left join fw  on fw.meterno = m.meterno
+left join alt on alt.meterno = m.meterno
+left join loc on loc.esi_loc = mc.esi_loc
+left join op  on op.esi_loc = mc.esi_loc
+left join mt  on mt.op_area_cd = op.op_area_cd
+order by m.meterno
+""").df()
+
+# %% 5. CHECK THE NUMBERS
+print("Rows in the file:          ", len(original_file))
+print("Unique meters in the file: ", len(meter_list))
+print("Rows in combined:          ", len(combined))
+print("Unique meters in combined: ", combined["meterno"].nunique())
+
+assert len(combined) == len(meter_list) == combined["meterno"].nunique(), "Row counts do not match"
+
+print("\nMeters found in each file:")
+print(combined[["in_hw_asset", "in_fw_hardware", "in_alltown"]].sum().to_string())
+
+print("\nBlanks in each column:")
+print(combined.isna().sum().to_string())
+
+needs_review = combined[
+    combined[["esi_loc", "formno", "mtrvolts", "latitude", "longitude", "METER TECH", "instratd"]].isna().any(axis=1)
+    | (combined["meter_status"] != "ACTIVE")
+]
+print("\nMeters to review:", len(needs_review))
+print(needs_review[["meterno", "meter_status", "formno", "mtrvolts", "latitude", "longitude",
+                    "METER TECH", "instratd", "in_hw_asset", "in_fw_hardware", "in_alltown"]].to_string())
+
+# %% 6. EXPORT - run after the checks look right
+# combined.to_excel(OUTPUT_FILE, index=False)
