@@ -1,11 +1,40 @@
-check_comments = conn.execute("""
-select fr_comments,
-       count(distinct wr_id) wr_count
-from wr
-where low_battery_flag = 'Y'
-and wr_status = 'COMPLETED'
-group by fr_comments
-order by wr_count desc
-limit 30
+wr_outcome = conn.execute("""
+with tagged as (
+    select *,
+        regexp_matches(upper(coalesce(fr_comments, '')), 'BATT') has_battery,
+        regexp_matches(upper(coalesce(fr_comments, '')),
+            'S4X|RANGER|(METER|MTR) (CHANGE|CHG)|(CHANGE|CHANGED|CHG|REPLACE|REPLACED) (OUT )?(THE )?(METER|MTR)|(^|[^A-Z])MC([^A-Z]|$)'
+        ) has_meter
+    from wr
+)
+select * exclude (has_battery, has_meter),
+    case when low_battery_flag = 'N' or wr_status <> 'COMPLETED' then null
+         when has_battery and has_meter then 'Mentions Both'
+         when has_meter then 'Meter Change'
+         when has_battery then 'Battery Change'
+         else 'Unclear' end battery_outcome
+from tagged
 """).df()
-check_comments
+
+
+check_split = conn.execute("""
+select battery_outcome, count(distinct wr_id) wr_count
+from wr_outcome
+where battery_outcome is not null
+group by battery_outcome
+order by wr_count desc
+""").df()
+check_split
+
+
+
+check_review = conn.execute("""
+select battery_outcome, fr_comments, count(distinct wr_id) wr_count
+from wr_outcome
+where battery_outcome in ('Mentions Both', 'Unclear')
+group by battery_outcome, fr_comments
+order by wr_count desc
+limit 40
+""").df()
+check_review
+
