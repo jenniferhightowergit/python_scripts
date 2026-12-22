@@ -1,27 +1,2 @@
-wr_outcome = conn.execute("""
-with cleaned as (
-    select *,
-        regexp_replace(upper(coalesce(fr_comments, '')),
-            '(CHANGED|REPLACED|REPLACE|CHG|XCHNGD) (OUT )?(THE )?(METER |MTR )?BATT?[EA]RY|METER CHANGE INTO ITSELF',
-            '#BATTDONE#', 'g') cmt
-    from wr
-),
-tagged as (
-    select *,
-        regexp_matches(cmt, '#BATTDONE#') battery_done,
-        regexp_matches(cmt, 'BATT|BATERY') has_battery,
-        regexp_matches(cmt,
-            'S4X|RANGER|(METER|MTR) (CHANGE|CHG|REPLACED)|(CHANGE|CHANGED|CHG|REPLACE|REPLACED) (OUT )?(THE )?(METER|MTR)|(^|[^A-Z])MC([^A-Z]|$)'
-        ) has_meter,
-        regexp_matches(cmt, 'CHANGED OUT|XCHNGD|SET NEW') has_swap
-    from cleaned
-)
-select * exclude (cmt, battery_done, has_battery, has_meter, has_swap),
-    case when low_battery_flag = 'N' or wr_status <> 'COMPLETED' then null
-         when battery_done and has_meter then 'Unclear'
-         when has_meter then 'Meter Change'
-         when has_battery then 'Battery Change'
-         when has_swap then 'Meter Change'
-         else 'Unclear' end battery_outcome
-from tagged
-""").df()
+wr_outcome.loc[wr_outcome['battery_outcome'].notna(),
+               ['battery_outcome', 'fr_comments']].sample(20)
