@@ -1,54 +1,31 @@
-wr_final = conn.execute("""
-with swapped as (
-    select distinct a.wr_id
-    from wr_outcome a
-    join df_all_mc h
-      on h.prev_meterno = a.meterno
-     and h.esi_loc = a.esi_loc
-     and h.meterno <> a.meterno
-     and abs(datediff('day', a.wr_worked_date::date, h.installation_date::date)) <= 7
-)
-select a.* exclude (battery_outcome),
-    a.battery_outcome comment_outcome,
-    case when s.wr_id is not null then 'Y' else 'N' end physically_changed,
-    case when a.battery_outcome is null then null
-         when s.wr_id is not null then 'Meter Change'
-         else a.battery_outcome end battery_outcome
-from wr_outcome a
-left join swapped s on a.wr_id = s.wr_id
-""").df()
+S4E WR REPORT - DATA DICTIONARY
 
+WHAT'S INCLUDED
+Work requests (WRs) for S4E meters. Canceled WRs are excluded. Counts are WRs, not meters, so one meter can have more than one WR.
 
+TABS
+Pending WR Counts: WRs still being worked as of the last update.
+YTD WR Counts: WRs completed since January 1, by date worked.
+Last 7 Days WR Created: WRs created today or in the prior 6 days, whether or not they are completed.
+Completed Monthly: The YTD completed WRs, split by month worked. The current month is partial.
+2044 WR Outcomes: What was done on completed 2044-Low Battery WRs.
 
+GROUPS
+FSR/SSR - Self Contained: Self contained meters, shown by D Group.
+Meter Tech - Instrument Rated: Instrument rated (IR) meters, shown by Meter Tech group.
 
-check_physical = conn.execute("""
-select comment_outcome, physically_changed, battery_outcome,
-       count(distinct wr_id) wr_count
-from wr_final
-where comment_outcome is not null
-group by all
-order by comment_outcome, physically_changed
-""").df()
-check_physical
+WR CATEGORY (each WR is counted once)
+2044-Low Battery: The instructions mention event 2044, whatever the order type.
+Meter Change: Meter change orders that are not 2044s.
+Meter Investigation: Investigation orders that are not 2044s.
 
+2044 OUTCOMES
+Meter Change: Meter history shows a different meter was installed within 7 days before to 1 day after the date worked, or the technician's comments say the meter was changed.
+Battery Change: No replacement was found in meter history, and the comments mention the battery but not a meter change.
+Unclear: Neither source shows what was done.
 
-
-check_gap = conn.execute("""
-select datediff('day', a.wr_worked_date::date, h.installation_date::date) day_gap,
-       count(distinct a.wr_id) wr_count
-from wr_outcome a
-join df_all_mc h
-  on h.prev_meterno = a.meterno
- and h.esi_loc = a.esi_loc
- and h.meterno <> a.meterno
-where a.battery_outcome is not null
-and abs(datediff('day', a.wr_worked_date::date, h.installation_date::date)) <= 60
-group by day_gap
-order by wr_count desc
-limit 20
-""").df()
-check_gap
-
-
-
-
+HOW TO READ IT
+- A blank cell means zero.
+- "Meter Change" on the 2044 tab is an outcome. On the other tabs it is an order type and excludes 2044s.
+- Don't add Pending, YTD and Last 7 Days together. The same WR can appear on more than one.
+- Outcomes based on comments depend on what the technician wrote.
