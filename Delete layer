@@ -1,2 +1,54 @@
-wr_outcome.loc[wr_outcome['battery_outcome'].notna(),
-               ['battery_outcome', 'fr_comments']].sample(20)
+wr_final = conn.execute("""
+with swapped as (
+    select distinct a.wr_id
+    from wr_outcome a
+    join df_all_mc h
+      on h.prev_meterno = a.meterno
+     and h.esi_loc = a.esi_loc
+     and h.meterno <> a.meterno
+     and abs(datediff('day', a.wr_worked_date::date, h.installation_date::date)) <= 7
+)
+select a.* exclude (battery_outcome),
+    a.battery_outcome comment_outcome,
+    case when s.wr_id is not null then 'Y' else 'N' end physically_changed,
+    case when a.battery_outcome is null then null
+         when s.wr_id is not null then 'Meter Change'
+         else a.battery_outcome end battery_outcome
+from wr_outcome a
+left join swapped s on a.wr_id = s.wr_id
+""").df()
+
+
+
+
+check_physical = conn.execute("""
+select comment_outcome, physically_changed, battery_outcome,
+       count(distinct wr_id) wr_count
+from wr_final
+where comment_outcome is not null
+group by all
+order by comment_outcome, physically_changed
+""").df()
+check_physical
+
+
+
+check_gap = conn.execute("""
+select datediff('day', a.wr_worked_date::date, h.installation_date::date) day_gap,
+       count(distinct a.wr_id) wr_count
+from wr_outcome a
+join df_all_mc h
+  on h.prev_meterno = a.meterno
+ and h.esi_loc = a.esi_loc
+ and h.meterno <> a.meterno
+where a.battery_outcome is not null
+and abs(datediff('day', a.wr_worked_date::date, h.installation_date::date)) <= 60
+group by day_gap
+order by wr_count desc
+limit 20
+""").df()
+check_gap
+
+
+
+
