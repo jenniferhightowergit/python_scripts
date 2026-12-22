@@ -1,10 +1,11 @@
-check_outcome = conn.execute("""
-select typ, "action", exec_code, fa_type,
+check_comments = conn.execute("""
+select fr_comments,
        count(distinct wr_id) wr_count
 from wr
 where low_battery_flag = 'Y'
 and wr_status = 'COMPLETED'
-group by all
+group by fr_comments
 order by wr_count desc
+limit 30
 """).df()
-check_outcome
+check_comments
