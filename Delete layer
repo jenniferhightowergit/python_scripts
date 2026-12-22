@@ -1,31 +1,125 @@
-S4E WR REPORT - DATA DICTIONARY
+# %% 1. SETTINGS - the only lines to change for a new list
+import duckdb
+import pandas as pd
 
-WHAT'S INCLUDED
-Work requests (WRs) for S4E meters. Canceled WRs are excluded. Counts are WRs, not meters, so one meter can have more than one WR.
+INPUT_FILE = r"C:\Users\UMUE\Documents\MAPPING_TEMPLATE\2026.12.22_Freq DL List from December 2025-Confirmed Verizon Coverage.xlsx"
+METER_COLUMN = "METER/DEVICE"
+OUTPUT_FILE = r"C:\Users\UMUE\Documents\MAPPING_TEMPLATE\MAP_DATA_2026.12.22.xlsx"
 
-TABS
-Pending WR Counts: WRs still being worked as of the last update.
-YTD WR Counts: WRs completed since January 1, by date worked.
-Last 7 Days WR Created: WRs created today or in the prior 6 days, whether or not they are completed.
-Completed Monthly: The YTD completed WRs, split by month worked. The current month is partial.
-2044 WR Outcomes: What was done on completed 2044-Low Battery WRs.
+# %% 2. LOAD YOUR OWN TABLES - same files you already use
+parquet_folder = r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet"
 
-GROUPS
-FSR/SSR - Self Contained: Self contained meters, shown by D Group.
-Meter Tech - Instrument Rated: Instrument rated (IR) meters, shown by Meter Tech group.
+oparea_esiloc = duckdb.read_parquet(parquet_folder + r"\OPSAREA_BY_ESILOC.parquet").df()
+df_hardware = duckdb.read_parquet(parquet_folder + r"\fw_hardware.parquet").df()
+df_all_mc = duckdb.read_parquet(parquet_folder + r"\METER_EFFECTIVEDATE_CHANGE.parquet").df()
+df_location = duckdb.read_parquet(parquet_folder + r"\df_location.parquet").df()
+df_alltown = duckdb.read_parquet(parquet_folder + r"\ALLTown.parquet").df()
+mtr_tech = pd.read_excel(r"C:\Users\UMUE\Documents\ForMapping\ALLTOWN_OP_AREA_CD_MSD_GROUP_METER_TECH.xlsx")
 
-WR CATEGORY (each WR is counted once)
-2044-Low Battery: The instructions mention event 2044, whatever the order type.
-Meter Change: Meter change orders that are not 2044s.
-Meter Investigation: Investigation orders that are not 2044s.
+conn = duckdb.connect()
 
-2044 OUTCOMES
-Meter Change: Meter history shows a different meter was installed within 7 days before to 1 day after the date worked, or the technician's comments say the meter was changed.
-Battery Change: No replacement was found in meter history, and the comments mention the battery but not a meter change.
-Unclear: Neither source shows what was done.
+# %% 3. LOAD THE LIST - keep only the meter number, one row per meter
+original_file = pd.read_excel(INPUT_FILE, dtype=str)
+original_file.columns = original_file.columns.str.strip()
 
-HOW TO READ IT
-- A blank cell means zero.
-- "Meter Change" on the 2044 tab is an outcome. On the other tabs it is an order type and excludes 2044s.
-- Don't add Pending, YTD and Last 7 Days together. The same WR can appear on more than one.
-- Outcomes based on comments depend on what the technician wrote.
+meter_list = original_file[[METER_COLUMN]].rename(columns={METER_COLUMN: "meterno"})
+meter_list["meterno"] = meter_list["meterno"].str.strip().str.upper()
+meter_list = meter_list[meter_list["meterno"].notna() & (meter_list["meterno"] != "")]
+meter_list = meter_list.drop_duplicates()
+
+# %% 4. BUILD THE MAP DATA
+# Every lookup is cut down to one row per key BEFORE it is joined,
+# so no join can add rows. Every join is a LEFT JOIN from meter_list,
+# so no join can drop a meter.
+combined = conn.execute("""
+with mc as (          -- most recent location for each meter
+    select upper(trim(meterno)) as meterno, esi_loc, status
+    from df_all_mc
+    where upper(trim(meterno)) in (select meterno from meter_list)
+    qualify row_number() over (
+        partition by upper(trim(meterno))
+        order by installation_date desc nulls last, meter_removal_date desc nulls last) = 1
+),
+hw as (               -- form and volts
+    select upper(trim(meterno)) as meterno, form, volt
+    from df_hardware
+    where upper(trim(meterno)) in (select meterno from meter_list)
+    qualify row_number() over (partition by upper(trim(meterno)) order by form, volt) = 1
+),
+alt as (              -- instrument rated flag
+    select upper(trim(meterno)) as meterno, instratd
+    from df_alltown
+    where upper(trim(meterno)) in (select meterno from meter_list)
+    qualify row_number() over (
+        partition by upper(trim(meterno)) order by meter_install_date desc nulls last) = 1
+),
+loc as (              -- address and coordinates
+    select esi_loc, address_line_1, zip, city, latitude, longitude
+    from df_location
+    where esi_loc in (select esi_loc from mc)
+    qualify row_number() over (
+        partition by esi_loc order by latitude nulls last, address_line_1) = 1
+),
+op as (               -- operations area
+    select esi_loc, upper(trim(op_area_cd)) as op_area_cd
+    from oparea_esiloc
+    where esi_loc in (select esi_loc from mc)
+    qualify row_number() over (partition by esi_loc order by op_area_cd nulls last) = 1
+),
+mt as (               -- meter tech group for each operations area
+    select upper(trim(OP_AREA_CD)) as op_area_cd, D_GROUP, DGROUP_NAME,
+           "METER TECH", METER_TECH_NAME, METER_TECH_MANAGER
+    from mtr_tech
+    qualify row_number() over (partition by upper(trim(OP_AREA_CD)) order by D_GROUP) = 1
+)
+select
+    m.meterno,
+    mc.esi_loc,
+    mc.status as meter_status,
+    hw.form as formno,
+    hw.volt as mtrvolts,
+    loc.address_line_1 as address,
+    loc.city,
+    loc.zip,
+    loc.latitude,
+    loc.longitude,
+    op.op_area_cd,
+    mt.D_GROUP,
+    mt.DGROUP_NAME,
+    mt."METER TECH",
+    mt.METER_TECH_NAME,
+    mt.METER_TECH_MANAGER,
+    alt.instratd
+from meter_list m
+left join mc  on mc.meterno = m.meterno
+left join hw  on hw.meterno = m.meterno
+left join alt on alt.meterno = m.meterno
+left join loc on loc.esi_loc = mc.esi_loc
+left join op  on op.esi_loc = mc.esi_loc
+left join mt  on mt.op_area_cd = op.op_area_cd
+order by m.meterno
+""").df()
+
+# %% 5. CHECK THE NUMBERS
+print("Rows in the file:          ", len(original_file))
+print("Unique meters in the file: ", len(meter_list))
+print("Rows in combined:          ", len(combined))
+print("Unique meters in combined: ", combined["meterno"].nunique())
+
+assert len(combined) == len(meter_list) == combined["meterno"].nunique(), "Row counts do not match"
+
+print("\nBlanks in each column:")
+print(combined.isna().sum())
+
+needs_review = combined[
+    combined[["esi_loc", "formno", "latitude", "longitude", "METER TECH", "instratd"]].isna().any(axis=1)
+    | (combined["meter_status"] != "ACTIVE")
+]
+print("\nMeters to review:", len(needs_review))
+print(needs_review.to_string())
+
+print("\nInstrument rated flag by form:")
+print(combined.groupby(["formno", "instratd"], dropna=False).size())
+
+# %% 6. EXPORT - run after the checks look right
+combined.to_excel(OUTPUT_FILE, index=False)
