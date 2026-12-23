@@ -1,38 +1,43 @@
-import os, duckdb, pandas as pd
+import sys, importlib, pandas as pd
+from pathlib import Path
+src_file = "training_labels_all_20261223.xlsx"          # your finished labels
+out_file = "training_labels_all_20261223_cleaned.xlsx"  # new file, the original isn't changed
 cats = ["BLOWN_FUSE", "COTDIS", "LOOSE_NEUTRAL"]
-key = ["wr_id", "fa_id"]
-out_file = "training_labels_all_20261223.xlsx"
-assert not os.path.exists(out_file), "File already exists. Rename it first so your labels aren't overwritten."
 
-# the ~940 orders in your local database, plus any labels saved there
-con = duckdb.connect(r"../data/database/dev.db", read_only=True)
-orders = con.sql("""select cast(wr_id as varchar) wr_id, cast(fa_id as varchar) fa_id,
-                    comments, instructions from training_orders""").df()
-db = con.sql(f"""select cast(o.wr_id as varchar) wr_id, cast(o.fa_id as varchar) fa_id,
-                 c.code, l.manual_label from training_order_category l
-                 join training_orders o on o.training_order_id = l.training_order_id
-                 join category c on c.category_id = l.category_id
-                 where c.code in {tuple(cats)}""").df()
-con.close()
+# find the team's CommentNormalizer in src/preprocessing and load it
+src = Path("../src").resolve()
+sys.path.insert(0, str(src))
+hits = [p for p in (src / "preprocessing").rglob("*.py")
+        if "class CommentNormalizer" in p.read_text(encoding="utf-8", errors="ignore")]
+assert hits, "CommentNormalizer not found in src/preprocessing"
+print("Using", hits[0])
+parts = hits[0].relative_to(src).with_suffix("").parts
+module = ".".join(p for p in parts if p != "__init__")
+CommentNormalizer = importlib.import_module(module).CommentNormalizer
 
-# your 75 new orders, and the labels you finished on 12/10
-new = pd.read_excel("work_order_samples_20260101_20261210.xlsx", dtype=str)
-done = pd.read_excel("training_labels_jennifer_wide_20261210.xlsx", dtype=str)
+df = pd.read_excel(src_file, dtype=str, keep_default_na=False)
 
-df = pd.concat([new[key + ["comments", "instructions"]], orders]).drop_duplicates(key).set_index(key)
-done = done.drop_duplicates(key).set_index(key)
+# check ids and labels before doing anything
+print("damaged ids:", (~(df.wr_id.str.fullmatch(r"\d{14}") & df.fa_id.str.fullmatch(r"\d{10}"))).sum())
 for c in cats:
-    saved = db[db.code == c].drop_duplicates(key).set_index(key)["manual_label"]
-    mine = pd.to_numeric(done[c]).reindex(df.index)
-    df[c] = mine.fillna(pd.to_numeric(saved).reindex(df.index)).astype("Int64")
-missing = len(done.index.difference(df.index))
-df = df.reset_index().replace(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", regex=True)
+    print(c, df[c].replace("", "blank").value_counts().to_dict())
+
+# run it the same way data_intake does
+work = df[["comments", "instructions"]].rename(columns=str.upper)
+result = CommentNormalizer().run(work, clean_columns=["COMMENTS", "INSTRUCTIONS"])
+if not isinstance(result, pd.DataFrame):
+    result = work                                # it cleaned the table in place
+print("columns returned:", list(result.columns))
+assert len(result) == len(df), "Row count changed, stop and send Claude a screenshot"
+for i, name in enumerate(["COMMENTS", "INSTRUCTIONS"]):
+    col = f"CLEANED_{name}" if f"CLEANED_{name}" in result.columns else name
+    df.insert(4 + i, f"cleaned_{name.lower()}", result[col].fillna("").astype(str).values)
 
 with pd.ExcelWriter(out_file, engine="openpyxl") as w:
     df.to_excel(w, index=False)
     for row in w.book.active.iter_rows():
         for cell in row:
             if cell.data_type == "f":
-                cell.data_type = "s"      # keep text starting with = as text
-print(len(df), "orders;", missing, "labeled rows not matched (should be 0)")
-print(pd.DataFrame({c: {"1s": (df[c] == 1).sum(), "0s": (df[c] == 0).sum(), "blank": df[c].isna().sum()} for c in cats}))
+                cell.data_type = "s"
+print("comments changed:", (df.comments != df.cleaned_comments).sum(), "of", len(df))
+df[["comments", "cleaned_comments"]].head(10)
