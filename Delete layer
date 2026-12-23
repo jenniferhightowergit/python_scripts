@@ -1,2 +1,4 @@
-spot = [combined["latitude"].round(4), combined["longitude"].round(4)]
-combined["longitude"] = combined["longitude"] + combined.groupby(spot).cumcount() * 0.002
+1. Some meters have been removed since the list was made and are marked as INACTIVE. I added a toggle on the map.
+2. Meter 101125503LG is inactive. It was removed on 6/3/2026 and replaced by 202969934LG. It isn't on the map because we have no lat/long for that location.
+3. Meter 092774214LG is active in CCB, but I couldn't find it in Command Center. We have no lat/long for it either, so its dot is a rough estimate based on the ZIP code. Please don't use that dot to pick a pilot location.
+4. Some meters share the same coordinates, so I moved them apart slightly. Zoom in to see each one.
