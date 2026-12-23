@@ -1,35 +1,7 @@
-df_hardware = duckdb.sql(f"""
-    select
-        hw.*,
-        trim(split_part(hw.description, ',', 6)) as volts
-    from read_parquet('{df_hardware_file_path}') hw
-    where trim(hw.meterno) in (select trim("METER/DEVICE") from original_file)
-    qualify row_number() over (
-        partition by trim(hw.meterno) order by hw.assetnum nulls last) = 1
-""").df()
+case when trim(split_part(hw.description, ',', 9)) in ('20', '020') then 'Y'
+     when trim(split_part(hw.description, ',', 9)) = '200' then 'N' end instratd
 
-hardware_check = duckdb.sql("""
-    select
-        o."METER/DEVICE",
-        hw.meterno,
-        o.Form as list_form,
-        hw.formno as hw_form,
-        o.Voltage as list_volts,
-        hw.volts as hw_volts,
-        hw.status,
-        hw.description
-    from original_file o
-    left join df_hardware hw on trim(hw.meterno) = trim(o."METER/DEVICE")
-    where o."METER/DEVICE" is not null
-    order by try_cast(o.Voltage as double) is distinct from try_cast(hw.volts as double) desc
-""").df()
 
-list_volts = pd.to_numeric(hardware_check["list_volts"], errors="coerce")
-hw_volts = pd.to_numeric(hardware_check["hw_volts"], errors="coerce")
+where trim(mc.meterno) in (select trim("METER/DEVICE") from original_file)
 
-print("Meters on the list:    ", original_file["METER/DEVICE"].str.strip().nunique())
-print("Found in hw_asset:     ", df_hardware["meterno"].str.strip().nunique())
-print("Extra duplicate rows:  ", len(df_hardware) - df_hardware["meterno"].str.strip().nunique())
-print("Volts that don't match:", (list_volts != hw_volts).sum())
 
-hardware_check
