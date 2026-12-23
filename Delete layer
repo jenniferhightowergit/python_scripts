@@ -1,7 +1,3 @@
-case when trim(split_part(hw.description, ',', 9)) in ('20', '020') then 'Y'
-     when trim(split_part(hw.description, ',', 9)) = '200' then 'N' end instratd
-
-
-where trim(mc.meterno) in (select trim("METER/DEVICE") from original_file)
+combined.loc[combined["meterno"] == "092774214LG", ["address", "zip"]] = ["9409 E STATE HIGHWAY 302", "79745"]
 
 
