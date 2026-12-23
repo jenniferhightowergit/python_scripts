@@ -1,4 +1,2 @@
-combined.loc[combined["meterno"] == "092774214LG", ["address", "zip"]] = ["9409 E STATE HIGHWAY 302", "79745"]
-
-
-combined.loc[combined["meterno"] == "092774214LG", ["latitude", "longitude"]] = [LAT, LONG]
+spot = [combined["latitude"].round(4), combined["longitude"].round(4)]
+combined["longitude"] = combined["longitude"] + combined.groupby(spot).cumcount() * 0.002
