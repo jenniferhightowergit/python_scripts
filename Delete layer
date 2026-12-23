@@ -1,3 +1,4 @@
 combined.loc[combined["meterno"] == "092774214LG", ["address", "zip"]] = ["9409 E STATE HIGHWAY 302", "79745"]
 
 
+combined.loc[combined["meterno"] == "092774214LG", ["latitude", "longitude"]] = [LAT, LONG]
