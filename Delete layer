@@ -1,4 +1,38 @@
-1. Some meters have been removed since the list was made and are marked as INACTIVE. I added a toggle on the map.
-2. Meter 101125503LG is inactive. It was removed on 6/3/2026 and replaced by 202969934LG. It isn't on the map because we have no lat/long for that location.
-3. Meter 092774214LG is active in CCB, but I couldn't find it in Command Center. We have no lat/long for it either, so its dot is a rough estimate based on the ZIP code. Please don't use that dot to pick a pilot location.
-4. Some meters share the same coordinates, so I moved them apart slightly. Zoom in to see each one.
+import os, duckdb, pandas as pd
+cats = ["BLOWN_FUSE", "COTDIS", "LOOSE_NEUTRAL"]
+key = ["wr_id", "fa_id"]
+out_file = "training_labels_all_20261223.xlsx"
+assert not os.path.exists(out_file), "File already exists. Rename it first so your labels aren't overwritten."
+
+# the ~940 orders in your local database, plus any labels saved there
+con = duckdb.connect(r"../data/database/dev.db", read_only=True)
+orders = con.sql("""select cast(wr_id as varchar) wr_id, cast(fa_id as varchar) fa_id,
+                    comments, instructions from training_orders""").df()
+db = con.sql(f"""select cast(o.wr_id as varchar) wr_id, cast(o.fa_id as varchar) fa_id,
+                 c.code, l.manual_label from training_order_category l
+                 join training_orders o on o.training_order_id = l.training_order_id
+                 join category c on c.category_id = l.category_id
+                 where c.code in {tuple(cats)}""").df()
+con.close()
+
+# your 75 new orders, and the labels you finished on 12/10
+new = pd.read_excel("work_order_samples_20260101_20261210.xlsx", dtype=str)
+done = pd.read_excel("training_labels_jennifer_wide_20261210.xlsx", dtype=str)
+
+df = pd.concat([new[key + ["comments", "instructions"]], orders]).drop_duplicates(key).set_index(key)
+done = done.drop_duplicates(key).set_index(key)
+for c in cats:
+    saved = db[db.code == c].drop_duplicates(key).set_index(key)["manual_label"]
+    mine = pd.to_numeric(done[c]).reindex(df.index)
+    df[c] = mine.fillna(pd.to_numeric(saved).reindex(df.index)).astype("Int64")
+missing = len(done.index.difference(df.index))
+df = df.reset_index().replace(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", regex=True)
+
+with pd.ExcelWriter(out_file, engine="openpyxl") as w:
+    df.to_excel(w, index=False)
+    for row in w.book.active.iter_rows():
+        for cell in row:
+            if cell.data_type == "f":
+                cell.data_type = "s"      # keep text starting with = as text
+print(len(df), "orders;", missing, "labeled rows not matched (should be 0)")
+print(pd.DataFrame({c: {"1s": (df[c] == 1).sum(), "0s": (df[c] == 0).sum(), "blank": df[c].isna().sum()} for c in cats}))
