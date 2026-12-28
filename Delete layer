@@ -1,20 +1,31 @@
-import sys
+# 10-label: one label per map location, listing every stop made there in order (for backtracks)
+# Run the map_points cell first each time (this cell adds columns to map_points).
+# Stops at the same spot (coordinates rounded to ~10 m) share one label like "3, 7"; only the first one shows it.
+map_points = conn.execute("""
+WITH loc AS (
+    SELECT emp_num, work_date, ROUND(latitude, 4) AS lat_r, ROUND(longitude, 4) AS lon_r,
+           STRING_AGG(CAST(path_order AS VARCHAR), ', ' ORDER BY path_order) AS stops_here,
+           MIN(path_order) AS first_stop_here,
+           COUNT(*) AS visits_here
+    FROM map_points
+    WHERE point_type = 'Ticket'
+    GROUP BY 1, 2, 3, 4
+)
+SELECT m.*,
+       l.stops_here, l.visits_here,
+       CASE WHEN m.point_type = 'Ticket' AND m.path_order = l.first_stop_here THEN l.stops_here END AS stop_label
+FROM map_points m
+LEFT JOIN loc l
+  ON  m.point_type = 'Ticket'
+  AND l.emp_num = m.emp_num AND l.work_date = m.work_date
+  AND l.lat_r = ROUND(m.latitude, 4) AND l.lon_r = ROUND(m.longitude, 4)
+""").df()
 
-if "real_read_excel" not in globals():
-    real_read_excel = pd.read_excel
-
-# show the repeated order and how you labeled it
-twice = real_read_excel(SAMPLES_FILE, dtype=str, keep_default_na=False)
-twice = twice[twice.duplicated(KEY, keep=False)]
-mine = real_read_excel(LABELS_FILE, dtype=str, keep_default_na=False)
-print(twice[KEY + ["category_code"]].to_string(index=False))
-print(mine.merge(twice[KEY].drop_duplicates(), on=KEY)[KEY + CATEGORIES].to_string(index=False))
-
-# use that order once, then do the practice run
-def read_once(path, **kw):
-    df = real_read_excel(path, **kw)
-    return df.drop_duplicates(KEY) if path == SAMPLES_FILE else df
-
-pd.read_excel = read_once
-sys.argv = ["merge"]
-main()
+# CHECK 10-label: locations visited more than once in a day
+conn.execute("""
+SELECT emp_num, work_date, path_order, wr_no, stops_here, stop_label
+FROM map_points
+WHERE visits_here > 1
+--AND emp_num = 'E7CR'
+ORDER BY emp_num, work_date, path_order
+""").df().head(50)
