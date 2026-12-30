@@ -1,38 +1,8 @@
-# 12-time-use: where each tech-day's time goes, for the team overview (one row per tech, day and category)
-# Window = first timed arrival/segment start to last segment end that day, from the Gantt data (timeline).
-# Other = window minus onsite minus drive (breaks, quick closes, untimed work, gaps). Never below 0.
-time_use = conn.execute("""
-WITH seg AS (
-    SELECT emp_num, work_date,
-        SUM(CASE WHEN segment = 'Onsite' THEN seg_minutes ELSE 0 END)                           AS onsite_min,
-        SUM(CASE WHEN segment = 'Between' AND backtrack_flag = 0 THEN seg_minutes ELSE 0 END)   AS drive_min,
-        SUM(CASE WHEN segment = 'Between' AND backtrack_flag = 1 THEN seg_minutes ELSE 0 END)   AS backtrack_drive_min,
-        DATE_DIFF('second', MIN(seg_start), MAX(seg_end)) / 60.0                                  AS window_min
-    FROM timeline
-    WHERE segment IN ('Onsite', 'Between')
-    GROUP BY emp_num, work_date
-),
-day AS (
-    SELECT s.*, GREATEST(window_min - onsite_min - drive_min - backtrack_drive_min, 0) AS other_min,
-           d.tech_name, d.serv_center_c
-    FROM seg s
-    LEFT JOIN tech_day d USING (emp_num, work_date)
-)
-SELECT emp_num, tech_name, serv_center_c, work_date, window_min, category, minutes
-FROM day
-UNPIVOT (minutes FOR category IN (
-    onsite_min          AS 'Onsite',
-    drive_min           AS 'Drive',
-    backtrack_drive_min AS 'Drive (backtrack)',
-    other_min           AS 'Other / gaps'))
-ORDER BY emp_num, work_date, category
-""").df()
-
-# CHECK 12-a: the four categories should add up to the window (more only when segments overlap)
-conn.execute("""
-SELECT emp_num, work_date, ROUND(MAX(window_min), 1) AS window_min, ROUND(SUM(minutes), 1) AS category_total
-FROM time_use
-GROUP BY 1, 2
-HAVING ABS(SUM(minutes) - MAX(window_min)) > 1
-ORDER BY 1, 2
-""").df().head(20)
+IF [Flag] = 'Typical' THEN 'Typical'
+ELSEIF [Metric] IN ('changes_per_day','battery_per_day','s4e_capture_rate','wr_per_day') THEN
+  IF [Flag] = 'High' THEN 'Above team (good)' ELSE 'Below team (look)' END
+ELSEIF [Metric] = 'median_onsite_min' THEN
+  IF [Flag] = 'High' THEN 'Long onsite (look)' ELSE 'Short onsite (look)' END
+ELSE
+  IF [Flag] = 'High' THEN 'Above team (look)' ELSE 'Below team (good)' END
+END
