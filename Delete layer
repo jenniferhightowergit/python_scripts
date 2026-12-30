@@ -1,103 +1,38 @@
-# 10-label (v4): one label per cluster of nearby stops, listing stops in order (e.g. "4-6" or "2, 9")
-# Run the map_points cell first each time (this cell adds columns to map_points).
-# Stops of the same tech-day within 400 meters of an earlier stop join that stop's label (change 400 below to tune).
+# 10-work: what was done at each stop, added to the Gantt data (timeline) and the map data (map_points)
+# Run after the timeline/map_points cell and the 10-label cell. Safe to re-run.
+timeline = timeline.drop(columns=['stop_work', 'credited_stop_seq'], errors='ignore')
+map_points = map_points.drop(columns=['stop_work'], errors='ignore')
+
+stop_work = conn.execute("""
+SELECT emp_num, work_date, stop_seq,
+       CASE WHEN isS4E = 1 AND isRemovedonWR = 1 THEN 'S4E meter change'
+            WHEN isBatteryChange = 1           THEN 'Battery change'
+            WHEN isS4E = 1                     THEN 'S4E, not changed'
+            ELSE 'Other work' END AS stop_work
+FROM ticket
+""").df()
+
+timeline = conn.execute("""
+SELECT tl.*, tl.stop_seq AS credited_stop_seq, w.stop_work
+FROM timeline tl
+LEFT JOIN stop_work w
+  ON w.emp_num = tl.emp_num AND w.work_date = tl.work_date AND w.stop_seq = tl.stop_seq
+""").df()
+
 map_points = conn.execute("""
-WITH RECURSIVE t AS (
-    SELECT emp_num, work_date, path_order, latitude, longitude
-    FROM map_points
-    WHERE point_type = 'Ticket' AND latitude IS NOT NULL AND longitude IS NOT NULL
-),
-pairs AS (   -- every pair of stops (same tech-day) within the radius, including a stop with itself
-    SELECT a.emp_num, a.work_date, a.path_order, b.path_order AS near_order
-    FROM t a
-    JOIN t b
-      ON  a.emp_num = b.emp_num AND a.work_date = b.work_date
-      AND 2 * 6371000 * ASIN(SQRT(
-            POWER(SIN(RADIANS(b.latitude - a.latitude) / 2), 2)
-          + COS(RADIANS(a.latitude)) * COS(RADIANS(b.latitude))
-          * POWER(SIN(RADIANS(b.longitude - a.longitude) / 2), 2)
-          )) <= 400   -- radius in meters
-),
-nearest AS (  -- the earliest stop near each stop (can be the stop itself)
-    SELECT emp_num, work_date, path_order, MIN(near_order) AS first_near
-    FROM pairs
-    GROUP BY 1, 2, 3
-),
-chain AS (    -- follow first_near links back until a stop points to itself (handles chains 3-4-5)
-    SELECT emp_num, work_date, path_order, first_near AS anchor_stop, 0 AS hops
-    FROM nearest
-    UNION ALL
-    SELECT c.emp_num, c.work_date, c.path_order, n.first_near, c.hops + 1
-    FROM chain c
-    JOIN nearest n
-      ON n.emp_num = c.emp_num AND n.work_date = c.work_date AND n.path_order = c.anchor_stop
-    WHERE n.first_near < c.anchor_stop
-),
-anchor AS (   -- final anchor = the root reached at the end of the chain
-    SELECT emp_num, work_date, path_order, MIN(anchor_stop) AS anchor_stop
-    FROM chain
-    GROUP BY 1, 2, 3
-),
-runs AS (    -- consecutive stops in a cluster become one run (11,12,13 -> 11-13)
-    SELECT emp_num, work_date, anchor_stop, path_order,
-           path_order - ROW_NUMBER() OVER (PARTITION BY emp_num, work_date, anchor_stop ORDER BY path_order) AS run_id
-    FROM anchor
-),
-run_text AS (
-    SELECT emp_num, work_date, anchor_stop, MIN(path_order) AS run_start, COUNT(*) AS run_len,
-           CASE WHEN MIN(path_order) = MAX(path_order) THEN CAST(MIN(path_order) AS VARCHAR)
-                ELSE CAST(MIN(path_order) AS VARCHAR) || '-' || CAST(MAX(path_order) AS VARCHAR) END AS txt
-    FROM runs
-    GROUP BY emp_num, work_date, anchor_stop, run_id
-),
-lbl AS (
-    SELECT emp_num, work_date, anchor_stop,
-           STRING_AGG(txt, ', ' ORDER BY run_start) AS stops_here,
-           SUM(run_len) AS visits_here
-    FROM run_text
-    GROUP BY 1, 2, 3
-)
-SELECT m.*,
-       l.stops_here, l.visits_here,
-       CASE WHEN m.point_type = 'Ticket' AND m.path_order = a.anchor_stop THEN l.stops_here END AS stop_label
+SELECT m.*, w.stop_work
 FROM map_points m
-LEFT JOIN anchor a
-  ON m.point_type = 'Ticket' AND a.emp_num = m.emp_num AND a.work_date = m.work_date AND a.path_order = m.path_order
-LEFT JOIN lbl l
-  ON l.emp_num = a.emp_num AND l.work_date = a.work_date AND l.anchor_stop = a.anchor_stop
+LEFT JOIN stop_work w
+  ON m.point_type = 'Ticket'
+ AND w.emp_num = m.emp_num AND w.work_date = m.work_date AND w.stop_seq = m.path_order
 """).df()
 
-# CHECK 10-label-a: every located stop must appear in exactly one visible label (expect 0)
-label_problems = conn.execute("""
-WITH parts AS (
-    SELECT emp_num, work_date,
-           TRIM(UNNEST(STRING_SPLIT(stop_label, ','))) AS part
-    FROM map_points
-    WHERE stop_label IS NOT NULL
-),
-vis AS (     -- expand "11-13" back into 11, 12, 13
-    SELECT emp_num, work_date, UNNEST(RANGE(
-             CAST(SPLIT_PART(part, '-', 1) AS INTEGER),
-             CAST(COALESCE(NULLIF(SPLIT_PART(part, '-', 2), ''), SPLIT_PART(part, '-', 1)) AS INTEGER) + 1
-           )) AS stop_in_label
-    FROM parts
-)
-SELECT t.emp_num, t.work_date, t.path_order, COUNT(v.stop_in_label) AS times_shown
-FROM map_points t
-LEFT JOIN vis v
-  ON v.emp_num = t.emp_num AND v.work_date = t.work_date AND v.stop_in_label = t.path_order
-WHERE t.point_type = 'Ticket' AND t.latitude IS NOT NULL AND t.longitude IS NOT NULL
-GROUP BY 1, 2, 3
-HAVING COUNT(v.stop_in_label) <> 1
-ORDER BY 1, 2, 3
-""").df()
-print("Stops not shown exactly once:", len(label_problems))
+# CHECK 10-work-a: each stop should have one stop_work (expect 0)
+print("Stops with more than one row:", len(conn.execute("""
+SELECT emp_num, work_date, stop_seq FROM stop_work GROUP BY 1, 2, 3 HAVING COUNT(*) > 1
+""").df()))
 
-# CHECK 10-label-b: stops that share a label
+# CHECK 10-work-b: how many stops of each kind
 conn.execute("""
-SELECT emp_num, work_date, path_order, wr_no, stops_here, stop_label
-FROM map_points
-WHERE visits_here > 1
---AND emp_num = 'U593'
-ORDER BY emp_num, work_date, path_order
-""").df().head(50)
+SELECT stop_work, COUNT(*) AS stops FROM stop_work GROUP BY 1 ORDER BY 2 DESC
+""").df()
