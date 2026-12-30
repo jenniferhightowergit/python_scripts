@@ -1,38 +1,38 @@
-# 10-work: what was done at each stop, added to the Gantt data (timeline) and the map data (map_points)
-# Run after the timeline/map_points cell and the 10-label cell. Safe to re-run.
-timeline = timeline.drop(columns=['stop_work', 'credited_stop_seq'], errors='ignore')
-map_points = map_points.drop(columns=['stop_work'], errors='ignore')
-
-stop_work = conn.execute("""
-SELECT emp_num, work_date, stop_seq,
-       CASE WHEN isS4E = 1 AND isRemovedonWR = 1 THEN 'S4E meter change'
-            WHEN isBatteryChange = 1           THEN 'Battery change'
-            WHEN isS4E = 1                     THEN 'S4E, not changed'
-            ELSE 'Other work' END AS stop_work
-FROM ticket
+# 12-time-use: where each tech-day's time goes, for the team overview (one row per tech, day and category)
+# Window = first timed arrival/segment start to last segment end that day, from the Gantt data (timeline).
+# Other = window minus onsite minus drive (breaks, quick closes, untimed work, gaps). Never below 0.
+time_use = conn.execute("""
+WITH seg AS (
+    SELECT emp_num, work_date,
+        SUM(CASE WHEN segment = 'Onsite' THEN seg_minutes ELSE 0 END)                           AS onsite_min,
+        SUM(CASE WHEN segment = 'Between' AND backtrack_flag = 0 THEN seg_minutes ELSE 0 END)   AS drive_min,
+        SUM(CASE WHEN segment = 'Between' AND backtrack_flag = 1 THEN seg_minutes ELSE 0 END)   AS backtrack_drive_min,
+        DATE_DIFF('second', MIN(seg_start), MAX(seg_end)) / 60.0                                  AS window_min
+    FROM timeline
+    WHERE segment IN ('Onsite', 'Between')
+    GROUP BY emp_num, work_date
+),
+day AS (
+    SELECT s.*, GREATEST(window_min - onsite_min - drive_min - backtrack_drive_min, 0) AS other_min,
+           d.tech_name, d.serv_center_c
+    FROM seg s
+    LEFT JOIN tech_day d USING (emp_num, work_date)
+)
+SELECT emp_num, tech_name, serv_center_c, work_date, window_min, category, minutes
+FROM day
+UNPIVOT (minutes FOR category IN (
+    onsite_min          AS 'Onsite',
+    drive_min           AS 'Drive',
+    backtrack_drive_min AS 'Drive (backtrack)',
+    other_min           AS 'Other / gaps'))
+ORDER BY emp_num, work_date, category
 """).df()
 
-timeline = conn.execute("""
-SELECT tl.*, tl.stop_seq AS credited_stop_seq, w.stop_work
-FROM timeline tl
-LEFT JOIN stop_work w
-  ON w.emp_num = tl.emp_num AND w.work_date = tl.work_date AND w.stop_seq = tl.stop_seq
-""").df()
-
-map_points = conn.execute("""
-SELECT m.*, w.stop_work
-FROM map_points m
-LEFT JOIN stop_work w
-  ON m.point_type = 'Ticket'
- AND w.emp_num = m.emp_num AND w.work_date = m.work_date AND w.stop_seq = m.path_order
-""").df()
-
-# CHECK 10-work-a: each stop should have one stop_work (expect 0)
-print("Stops with more than one row:", len(conn.execute("""
-SELECT emp_num, work_date, stop_seq FROM stop_work GROUP BY 1, 2, 3 HAVING COUNT(*) > 1
-""").df()))
-
-# CHECK 10-work-b: how many stops of each kind
+# CHECK 12-a: the four categories should add up to the window (more only when segments overlap)
 conn.execute("""
-SELECT stop_work, COUNT(*) AS stops FROM stop_work GROUP BY 1 ORDER BY 2 DESC
-""").df()
+SELECT emp_num, work_date, ROUND(MAX(window_min), 1) AS window_min, ROUND(SUM(minutes), 1) AS category_total
+FROM time_use
+GROUP BY 1, 2
+HAVING ABS(SUM(minutes) - MAX(window_min)) > 1
+ORDER BY 1, 2
+""").df().head(20)
