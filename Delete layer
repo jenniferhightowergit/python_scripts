@@ -1,8 +1,41 @@
-IF [Flag] = 'Typical' THEN 'Typical'
-ELSEIF [Metric] IN ('changes_per_day','battery_per_day','s4e_capture_rate','wr_per_day') THEN
-  IF [Flag] = 'High' THEN 'Above team (good)' ELSE 'Below team (look)' END
-ELSEIF [Metric] = 'median_onsite_min' THEN
-  IF [Flag] = 'High' THEN 'Long onsite (look)' ELSE 'Short onsite (look)' END
-ELSE
-  IF [Flag] = 'High' THEN 'Above team (look)' ELSE 'Below team (good)' END
-END
+# 9-profile: tech work profile from ticket mix (IR vs self-contained), added to tech_summary
+# ir_share = share of a tech's field-work meter tickets whose ticket type contains the word IR.
+# tech_profile: 'IR tech' when ir_share >= 0.50 (placeholder cutoff - check CHECK 9-profile-a first).
+# Safe to re-run.
+tech_summary = tech_summary.drop(columns=['ir_tickets', 'field_tickets', 'ir_share', 'tech_profile'], errors='ignore')
+
+tech_summary = conn.execute("""
+WITH p AS (
+    SELECT emp_num,
+        COUNT(*) AS field_tickets,
+        SUM(CASE WHEN regexp_matches(UPPER(ticket_type), '(^|[^A-Z])IR([^A-Z]|$)') THEN 1 ELSE 0 END) AS ir_tickets
+    FROM ticket
+    WHERE work_category = 'Field work' AND is_meter_work = 1
+    GROUP BY emp_num
+)
+SELECT s.*, p.ir_tickets, p.field_tickets,
+       ROUND(p.ir_tickets / NULLIF(p.field_tickets, 0), 3) AS ir_share,
+       CASE WHEN p.field_tickets IS NULL THEN 'No field work'
+            WHEN p.ir_tickets / p.field_tickets >= 0.50 THEN 'IR tech'
+            ELSE 'Self-contained tech' END AS tech_profile
+FROM tech_summary s
+LEFT JOIN p USING (emp_num)
+""").df()
+
+# CHECK 9-profile-a: how techs spread by IR share (look for a natural gap to set the cutoff)
+print(conn.execute("""
+SELECT FLOOR(ir_share * 10) / 10 AS ir_share_from, COUNT(*) AS techs,
+       ROUND(AVG(s4e_meter_changes / NULLIF(days_worked, 0)), 2) AS avg_changes_per_day
+FROM tech_summary
+WHERE ir_share IS NOT NULL
+GROUP BY 1 ORDER BY 1
+""").df())
+
+# CHECK 9-profile-b: which ticket types count as IR (make sure nothing odd matches)
+conn.execute("""
+SELECT ticket_type, COUNT(*) AS visits
+FROM ticket
+WHERE work_category = 'Field work' AND is_meter_work = 1
+  AND regexp_matches(UPPER(ticket_type), '(^|[^A-Z])IR([^A-Z]|$)')
+GROUP BY 1 ORDER BY 2 DESC
+""").df().head(40)
