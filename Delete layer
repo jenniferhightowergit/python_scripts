@@ -1,41 +1,34 @@
-# 9-profile: tech work profile from ticket mix (IR vs self-contained), added to tech_summary
-# ir_share = share of a tech's field-work meter tickets whose ticket type contains the word IR.
-# tech_profile: 'IR tech' when ir_share >= 0.50 (placeholder cutoff - check CHECK 9-profile-a first).
-# Safe to re-run.
-tech_summary = tech_summary.drop(columns=['ir_tickets', 'field_tickets', 'ir_share', 'tech_profile'], errors='ignore')
-
-tech_summary = conn.execute("""
-WITH p AS (
-    SELECT emp_num,
-        COUNT(*) AS field_tickets,
-        SUM(CASE WHEN regexp_matches(UPPER(ticket_type), '(^|[^A-Z])IR([^A-Z]|$)') THEN 1 ELSE 0 END) AS ir_tickets
-    FROM ticket
-    WHERE work_category = 'Field work' AND is_meter_work = 1
-    GROUP BY emp_num
+meter_dim = conn.execute("""
+WITH mc AS (      -- latest history row per meter (3001-01-01 = still installed)
+    SELECT * FROM df_all_mc
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY TRIM(meterno)
+                               ORDER BY meter_removal_date DESC, installation_date DESC) = 1
+),
+hw AS (           -- one hardware row per meter
+    SELECT *,
+        TRIM(SPLIT_PART(description, ',', 6)) AS volts,
+        TRIM(SPLIT_PART(description, ',', 9)) AS meter_class
+    FROM df_hardware
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY TRIM(meterno) ORDER BY assetnum NULLS LAST) = 1
 )
-SELECT s.*, p.ir_tickets, p.field_tickets,
-       ROUND(p.ir_tickets / NULLIF(p.field_tickets, 0), 3) AS ir_share,
-       CASE WHEN p.field_tickets IS NULL THEN 'No field work'
-            WHEN p.ir_tickets / p.field_tickets >= 0.50 THEN 'IR tech'
-            ELSE 'Self-contained tech' END AS tech_profile
-FROM tech_summary s
-LEFT JOIN p USING (emp_num)
+SELECT TRIM(mc.meterno) AS meterno, mc.esi_loc, mc.status,
+       CAST(mc.installation_date AS DATE) AS installation_date,
+       CAST(mc.meter_removal_date AS DATE) AS meter_removal_date,
+       hw.formno, hw.volts, hw.meter_class,
+       CASE WHEN hw.meter_class IN ('20', '020') THEN 'Y'
+            WHEN hw.meter_class = '200' THEN 'N' END AS instratd,
+       CASE WHEN UPPER(hw.hardware_model) LIKE '%S4E%' THEN 1 ELSE 0 END AS is_s4e,
+       hw.hardware_model, hw.description,
+       CASE WHEN hw.meterno IS NULL THEN 1 ELSE 0 END AS no_hardware_row
+FROM mc
+LEFT JOIN hw ON TRIM(hw.meterno) = TRIM(mc.meterno)
 """).df()
 
-# CHECK 9-profile-a: how techs spread by IR share (look for a natural gap to set the cutoff)
-print(conn.execute("""
-SELECT FLOOR(ir_share * 10) / 10 AS ir_share_from, COUNT(*) AS techs,
-       ROUND(AVG(s4e_meter_changes / NULLIF(days_worked, 0)), 2) AS avg_changes_per_day
-FROM tech_summary
-WHERE ir_share IS NOT NULL
-GROUP BY 1 ORDER BY 1
-""").df())
+# CHECK 0-a: one row per meter (expect 0)
+print("Duplicate meters:", len(meter_dim) - meter_dim['meterno'].nunique())
+# CHECK 0-b: IR split by status
+print(conn.execute("SELECT status, instratd, COUNT(*) AS meters FROM meter_dim GROUP BY ALL ORDER BY ALL").df())
+# CHECK 0-c: meter classes not mapped to Y/N yet
+conn.execute("SELECT meter_class, COUNT(*) AS meters FROM meter_dim WHERE instratd IS NULL GROUP BY 1 ORDER BY 2 DESC").df().head(20)
 
-# CHECK 9-profile-b: which ticket types count as IR (make sure nothing odd matches)
-conn.execute("""
-SELECT ticket_type, COUNT(*) AS visits
-FROM ticket
-WHERE work_category = 'Field work' AND is_meter_work = 1
-  AND regexp_matches(UPPER(ticket_type), '(^|[^A-Z])IR([^A-Z]|$)')
-GROUP BY 1 ORDER BY 2 DESC
-""").df().head(40)
+# meter_dim.to_parquet(r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\meter_dim.parquet", index=False)
