@@ -10,25 +10,32 @@ hw AS (           -- one hardware row per meter
         TRIM(SPLIT_PART(description, ',', 9)) AS meter_class
     FROM df_hardware
     QUALIFY ROW_NUMBER() OVER (PARTITION BY TRIM(meterno) ORDER BY assetnum NULLS LAST) = 1
+),
+alt AS (          -- ALLTown IR flag: active meters only, fills gaps in the description rule
+    SELECT TRIM(meterno) AS meterno, MAX(instratd) AS alltown_instratd
+    FROM df_alltown GROUP BY 1
 )
 SELECT TRIM(mc.meterno) AS meterno, mc.esi_loc, mc.status,
        CAST(mc.installation_date AS DATE) AS installation_date,
        CAST(mc.meter_removal_date AS DATE) AS meter_removal_date,
        hw.formno, hw.volts, hw.meter_class,
-       CASE WHEN hw.meter_class IN ('20', '020') THEN 'Y'
-            WHEN hw.meter_class = '200' THEN 'N' END AS instratd,
+       COALESCE(CASE WHEN hw.meter_class IN ('20', '020') THEN 'Y'
+                     WHEN hw.meter_class = '200' THEN 'N' END,
+                alt.alltown_instratd)                     AS instratd,
+       CASE WHEN hw.meter_class IN ('20', '020', '200') THEN 'Description'
+            WHEN alt.alltown_instratd IS NOT NULL THEN 'ALLTown'
+            ELSE 'None' END                               AS instratd_source,
        CASE WHEN UPPER(hw.hardware_model) LIKE '%S4E%' THEN 1 ELSE 0 END AS is_s4e,
        hw.hardware_model, hw.description,
        CASE WHEN hw.meterno IS NULL THEN 1 ELSE 0 END AS no_hardware_row
 FROM mc
 LEFT JOIN hw ON TRIM(hw.meterno) = TRIM(mc.meterno)
+LEFT JOIN alt ON alt.meterno = TRIM(mc.meterno)
 """).df()
 
 # CHECK 0-a: one row per meter (expect 0)
 print("Duplicate meters:", len(meter_dim) - meter_dim['meterno'].nunique())
-# CHECK 0-b: IR split by status
-print(conn.execute("SELECT status, instratd, COUNT(*) AS meters FROM meter_dim GROUP BY ALL ORDER BY ALL").df())
-# CHECK 0-c: meter classes not mapped to Y/N yet
-conn.execute("SELECT meter_class, COUNT(*) AS meters FROM meter_dim WHERE instratd IS NULL GROUP BY 1 ORDER BY 2 DESC").df().head(20)
-
-# meter_dim.to_parquet(r"C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\meter_dim.parquet", index=False)
+# CHECK 0-b: IR flag by status and source (ACTIVE / None should now be ~0)
+print(conn.execute("""
+SELECT status, instratd_source, instratd, COUNT(*) AS meters FROM meter_dim GROUP BY ALL ORDER BY ALL
+""").df())
