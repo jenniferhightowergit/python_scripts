@@ -1,50 +1,29 @@
-meter_dim = conn.execute("""
-WITH mc AS (      -- latest history row per meter (3001-01-01 = still installed)
-    SELECT * FROM df_all_mc
-    QUALIFY ROW_NUMBER() OVER (PARTITION BY TRIM(meterno)
-                               ORDER BY meter_removal_date DESC, installation_date DESC) = 1
-),
-hw AS (           -- one hardware row per meter
-    SELECT *,
-        TRIM(SPLIT_PART(description, ',', 6)) AS volts,
-        TRIM(SPLIT_PART(description, ',', 9)) AS meter_class,
-        TRY_CAST(REGEXP_EXTRACT(TRIM(formno), '^0*([0-9]+)', 1) AS INTEGER) AS form_num  -- '09' -> 9, '12S' -> 12
-    FROM df_hardware
-    QUALIFY ROW_NUMBER() OVER (PARTITION BY TRIM(meterno) ORDER BY assetnum NULLS LAST) = 1
-),
-alt AS (          -- ALLTown IR flag: active meters only
-    SELECT TRIM(meterno) AS meterno, MAX(instratd) AS alltown_instratd
-    FROM df_alltown GROUP BY 1
-)
-SELECT TRIM(mc.meterno) AS meterno, mc.esi_loc, mc.status,
-       CAST(mc.installation_date AS DATE) AS installation_date,
-       CAST(mc.meter_removal_date AS DATE) AS meter_removal_date,
-       hw.formno, hw.form_num, hw.volts, hw.meter_class,
-       COALESCE(CASE WHEN hw.meter_class IN ('20', '020') THEN 'Y'
-                     WHEN hw.meter_class = '200' THEN 'N' END,
-                alt.alltown_instratd,
-                CASE WHEN hw.form_num IN (3, 4, 5, 6, 8, 9, 36, 45) THEN 'Y'   -- IR forms (Steve)
-                     WHEN hw.form_num IN (1, 2, 12, 16) THEN 'N' END)          -- self-contained (Steve)
-                                                          AS instratd,
-       CASE WHEN hw.meter_class IN ('20', '020', '200') THEN 'Description'
-            WHEN alt.alltown_instratd IS NOT NULL THEN 'ALLTown'
-            WHEN hw.form_num IN (1, 2, 3, 4, 5, 6, 8, 9, 12, 16, 36, 45) THEN 'Form rule'
-            ELSE 'None' END                               AS instratd_source,
-       CASE WHEN UPPER(hw.hardware_model) LIKE '%S4E%' THEN 1 ELSE 0 END AS is_s4e,
-       hw.hardware_model, hw.description,
-       CASE WHEN hw.meterno IS NULL THEN 1 ELSE 0 END AS no_hardware_row
-FROM mc
-LEFT JOIN hw ON TRIM(hw.meterno) = TRIM(mc.meterno)
-LEFT JOIN alt ON alt.meterno = TRIM(mc.meterno)
+conn.execute("""
+SELECT COUNT(*) AS esi_locs_with_dupes,
+       SUM(CASE WHEN n_versions > 1 THEN 1 ELSE 0 END) AS esi_locs_that_really_differ
+FROM (SELECT esi_loc, COUNT(DISTINCT (address_line_1, zip, latitude, longitude)) AS n_versions
+      FROM df_location GROUP BY esi_loc HAVING COUNT(*) > 1)
 """).df()
 
-# CHECK 0-a: one row per meter (expect 0)
-print("Duplicate meters:", len(meter_dim) - meter_dim['meterno'].nunique())
-# CHECK 0-b: IR flag by status and source
-print(conn.execute("""
-SELECT status, instratd_source, instratd, COUNT(*) AS meters FROM meter_dim GROUP BY ALL ORDER BY ALL
-""").df())
-# CHECK 0-c: forms still unmapped (any big ones -> ask Steve)
-conn.execute("""
-SELECT formno, COUNT(*) AS meters FROM meter_dim WHERE instratd IS NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 15
+
+
+
+location_dim = conn.execute("""
+WITH loc AS (
+    SELECT * FROM df_location
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY TRIM(esi_loc)
+                               ORDER BY (latitude IS NULL), address_line_1) = 1
+)
+SELECT m.*,
+       l.address_line_1, l.zip, l.city, l.county, l.state,
+       l.feeder, l.substation, l.weather_zone, l.latitude, l.longitude
+FROM meter_dim m
+LEFT JOIN loc l ON TRIM(l.esi_loc) = TRIM(m.esi_loc)
 """).df()
+
+print("Duplicate meters:", len(location_dim) - location_dim['meterno'].nunique())   # expect 0
+
+
+
+
+
