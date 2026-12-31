@@ -1,32 +1,4 @@
-tech_summary = tech_summary.drop(columns=['ir_tickets', 'field_tickets', 'field_visits', 'ir_visits',
-                                          'unknown_visits', 'ir_share', 'tech_profile'], errors='ignore')
-tech_summary = conn.execute(r"""
-WITH v AS (       -- each field meter visit, with the meter's IR flag from the hardware table
-    SELECT t.emp_num, md.instratd
-    FROM ticket t
-    LEFT JOIN read_parquet('C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\All_Hardware_IR_Volt_MeterTech.parquet') md
-           ON md.meterno = TRIM(t.meterno)
-    WHERE t.work_category = 'Field work' AND t.is_meter_work = 1
-),
-p AS (
-    SELECT emp_num,
-           COUNT(*) AS field_visits,
-           SUM(CASE WHEN instratd = 'Y' THEN 1 ELSE 0 END) AS ir_visits,
-           SUM(CASE WHEN instratd IS NULL THEN 1 ELSE 0 END) AS unknown_visits
-    FROM v GROUP BY emp_num
-)
-SELECT s.*, p.field_visits, p.ir_visits, p.unknown_visits,
-       ROUND(p.ir_visits / NULLIF(p.field_visits - p.unknown_visits, 0), 3) AS ir_share,
        CASE WHEN p.field_visits IS NULL THEN 'No field work'
-            WHEN p.ir_visits / NULLIF(p.field_visits - p.unknown_visits, 0) >= 0.50 THEN 'Meter tech (IR)'
+            WHEN p.field_visits = p.unknown_visits THEN 'Unknown'
+            WHEN p.ir_visits / (p.field_visits - p.unknown_visits) >= 0.50 THEN 'Meter tech (IR)'
             ELSE 'SSR/FSR (self-contained)' END AS tech_profile
-FROM tech_summary s
-LEFT JOIN p USING (emp_num)
-""").df()
-
-# CHECK: how cleanly techs split (expect most near 0 or near 1, few in the middle)
-conn.execute("""
-SELECT FLOOR(ir_share * 10) / 10 AS ir_share_bucket, COUNT(*) AS techs,
-       ROUND(AVG(changes_per_day), 2) AS avg_changes_per_day
-FROM tech_summary GROUP BY 1 ORDER BY 1
-""").df()
