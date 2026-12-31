@@ -7,23 +7,28 @@ WITH mc AS (      -- latest history row per meter (3001-01-01 = still installed)
 hw AS (           -- one hardware row per meter
     SELECT *,
         TRIM(SPLIT_PART(description, ',', 6)) AS volts,
-        TRIM(SPLIT_PART(description, ',', 9)) AS meter_class
+        TRIM(SPLIT_PART(description, ',', 9)) AS meter_class,
+        TRY_CAST(REGEXP_EXTRACT(TRIM(formno), '^0*([0-9]+)', 1) AS INTEGER) AS form_num  -- '09' -> 9, '12S' -> 12
     FROM df_hardware
     QUALIFY ROW_NUMBER() OVER (PARTITION BY TRIM(meterno) ORDER BY assetnum NULLS LAST) = 1
 ),
-alt AS (          -- ALLTown IR flag: active meters only, fills gaps in the description rule
+alt AS (          -- ALLTown IR flag: active meters only
     SELECT TRIM(meterno) AS meterno, MAX(instratd) AS alltown_instratd
     FROM df_alltown GROUP BY 1
 )
 SELECT TRIM(mc.meterno) AS meterno, mc.esi_loc, mc.status,
        CAST(mc.installation_date AS DATE) AS installation_date,
        CAST(mc.meter_removal_date AS DATE) AS meter_removal_date,
-       hw.formno, hw.volts, hw.meter_class,
+       hw.formno, hw.form_num, hw.volts, hw.meter_class,
        COALESCE(CASE WHEN hw.meter_class IN ('20', '020') THEN 'Y'
                      WHEN hw.meter_class = '200' THEN 'N' END,
-                alt.alltown_instratd)                     AS instratd,
+                alt.alltown_instratd,
+                CASE WHEN hw.form_num IN (3, 4, 5, 6, 8, 9, 36, 45) THEN 'Y'   -- IR forms (Steve)
+                     WHEN hw.form_num IN (1, 2, 12, 16) THEN 'N' END)          -- self-contained (Steve)
+                                                          AS instratd,
        CASE WHEN hw.meter_class IN ('20', '020', '200') THEN 'Description'
             WHEN alt.alltown_instratd IS NOT NULL THEN 'ALLTown'
+            WHEN hw.form_num IN (1, 2, 3, 4, 5, 6, 8, 9, 12, 16, 36, 45) THEN 'Form rule'
             ELSE 'None' END                               AS instratd_source,
        CASE WHEN UPPER(hw.hardware_model) LIKE '%S4E%' THEN 1 ELSE 0 END AS is_s4e,
        hw.hardware_model, hw.description,
@@ -35,7 +40,11 @@ LEFT JOIN alt ON alt.meterno = TRIM(mc.meterno)
 
 # CHECK 0-a: one row per meter (expect 0)
 print("Duplicate meters:", len(meter_dim) - meter_dim['meterno'].nunique())
-# CHECK 0-b: IR flag by status and source (ACTIVE / None should now be ~0)
+# CHECK 0-b: IR flag by status and source
 print(conn.execute("""
 SELECT status, instratd_source, instratd, COUNT(*) AS meters FROM meter_dim GROUP BY ALL ORDER BY ALL
 """).df())
+# CHECK 0-c: forms still unmapped (any big ones -> ask Steve)
+conn.execute("""
+SELECT formno, COUNT(*) AS meters FROM meter_dim WHERE instratd IS NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 15
+""").df()
