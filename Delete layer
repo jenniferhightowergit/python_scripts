@@ -1,39 +1,13 @@
-handoff = conn.execute(r"""
-WITH enc AS (
-  SELECT DISTINCT m.emp_num, m.work_date, TRIM(m.meterno) AS meterno
-  FROM map_points m WHERE m.point_type = 'Nearby S4E'
-),
-enc_p AS (
-  SELECT e.*, s.tech_profile
-  FROM enc e JOIN tech_summary_flags s USING (emp_num)
-  WHERE s.tech_profile IN ('Meter tech (IR)', 'SSR/FSR (self-contained)')
-),
-removed AS (   -- first removal on or after the day it was passed
-  SELECT e.emp_num, e.work_date, e.meterno,
-         MIN(CAST(mc.meter_removal_date AS DATE)) AS removed_date
-  FROM enc_p e
-  JOIN df_all_mc mc ON TRIM(mc.meterno) = e.meterno
-   AND CAST(mc.meter_removal_date AS DATE) >= CAST(e.work_date AS DATE)
-  GROUP BY e.emp_num, e.work_date, e.meterno
-),
-who AS (       -- which group removed it, if it was a tech in our data
-  SELECT TRIM(t.meterno) AS meterno, CAST(t.work_date AS DATE) AS removed_date,
-         ANY_VALUE(s.tech_profile) AS remover_profile
-  FROM ticket t JOIN tech_summary_flags s USING (emp_num)
-  WHERE t.isRemovedonWR = 1
-  GROUP BY 1, 2
+conn.execute(r"""
+WITH s4e AS (
+  SELECT DISTINCT TRIM(meterno) AS meterno
+  FROM map_points WHERE point_type = 'Nearby S4E'
 )
-SELECT e.tech_profile AS passed_by,
-       CASE WHEN r.removed_date IS NULL THEN '1 Not removed yet'
-            WHEN r.removed_date = CAST(e.work_date AS DATE) THEN '2 Removed same day'
-            WHEN r.removed_date <= CAST(e.work_date AS DATE) + 30 THEN '3 Removed within 30 days'
-            ELSE '4 Removed later' END AS outcome,
-       COALESCE(w.remover_profile,
-                CASE WHEN r.removed_date IS NOT NULL THEN 'Someone outside study data' END) AS removed_by,
-       COUNT(*) AS s4e_passed
-FROM enc_p e
-LEFT JOIN removed r USING (emp_num, work_date, meterno)
-LEFT JOIN who w ON w.meterno = e.meterno AND w.removed_date = r.removed_date
-GROUP BY 1, 2, 3 ORDER BY 1, 2, 3
+SELECT h.instratd, h.instratd_source, h.meter_class, h.form_num, h.volts,
+       COUNT(*) AS meters
+FROM s4e
+LEFT JOIN read_parquet('C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\All_Hardware_IR_Volt_MeterTech.parquet') h
+       USING (meterno)
+GROUP BY ALL ORDER BY meters DESC
+LIMIT 25
 """).df()
-handoff
