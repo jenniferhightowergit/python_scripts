@@ -1,29 +1,10 @@
 conn.execute("""
-SELECT COUNT(*) AS esi_locs_with_dupes,
-       SUM(CASE WHEN n_versions > 1 THEN 1 ELSE 0 END) AS esi_locs_that_really_differ
-FROM (SELECT esi_loc, COUNT(DISTINCT (address_line_1, zip, latitude, longitude)) AS n_versions
-      FROM df_location GROUP BY esi_loc HAVING COUNT(*) > 1)
-""").df()
-
-
-
-
-location_dim = conn.execute("""
-WITH loc AS (
-    SELECT * FROM df_location
-    QUALIFY ROW_NUMBER() OVER (PARTITION BY TRIM(esi_loc)
-                               ORDER BY (latitude IS NULL), address_line_1) = 1
+WITH d AS (
+    SELECT esi_loc FROM df_location GROUP BY esi_loc
+    HAVING COUNT(DISTINCT (address_line_1, zip, latitude, longitude)) > 1
+    LIMIT 5
 )
-SELECT m.*,
-       l.address_line_1, l.zip, l.city, l.county, l.state,
-       l.feeder, l.substation, l.weather_zone, l.latitude, l.longitude
-FROM meter_dim m
-LEFT JOIN loc l ON TRIM(l.esi_loc) = TRIM(m.esi_loc)
+SELECT l.esi_loc, l.address_line_1, l.zip, l.city, l.latitude, l.longitude
+FROM df_location l JOIN d USING (esi_loc)
+ORDER BY l.esi_loc
 """).df()
-
-print("Duplicate meters:", len(location_dim) - location_dim['meterno'].nunique())   # expect 0
-
-
-
-
-
