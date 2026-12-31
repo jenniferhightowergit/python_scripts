@@ -1,47 +1,42 @@
 meter_tech_dim = conn.execute("""
-SELECT a.*, b.op_area_cd, b.D_GROUP, b.DGROUP_NAME, b."METER TECH", b.METER_TECH_NAME, b.METER_TECH_MANAGER
-FROM location_dim a
-LEFT JOIN mtr_tech b ON TRIM(b.esi_loc) = TRIM(a.esi_loc)
-""").df()
-print("Duplicate meters:", len(meter_tech_dim) - meter_tech_dim['meterno'].nunique())   # expect 0
-
-meter_tech_dim = conn.execute("""
-WITH have AS (    -- esi_locs that HAVE an op area, put on a ~2 km grid
-    SELECT DISTINCT TRIM(esi_loc) AS esi_loc, latitude, longitude,
-           op_area_cd, D_GROUP, DGROUP_NAME, "METER TECH", METER_TECH_NAME, METER_TECH_MANAGER,
-           CAST(FLOOR(latitude * 50) AS INT) AS gy, CAST(FLOOR(longitude * 50) AS INT) AS gx
+WITH cells AS (   -- one row per ~2 km grid square: the most common op area there
+    SELECT CAST(FLOOR(latitude * 50) AS INT) AS gy, CAST(FLOOR(longitude * 50) AS INT) AS gx,
+           MODE(op_area_cd) AS op_area_cd, COUNT(*) AS meters_in_cell
     FROM meter_tech_dim
     WHERE op_area_cd IS NOT NULL AND latitude IS NOT NULL
+    GROUP BY 1, 2
 ),
-need AS (         -- esi_locs MISSING an op area: look in their grid square + the 8 around it
-    SELECT DISTINCT TRIM(esi_loc) AS esi_loc, latitude, longitude,
-           CAST(FLOOR(latitude * 50) AS INT) + dy AS gy, CAST(FLOOR(longitude * 50) AS INT) + dx AS gx
-    FROM meter_tech_dim, (VALUES (-1), (0), (1)) a(dy), (VALUES (-1), (0), (1)) b(dx)
-    WHERE op_area_cd IS NULL AND latitude IS NOT NULL
+groups AS (       -- the group columns that go with each op area
+    SELECT op_area_cd, ANY_VALUE(D_GROUP) AS D_GROUP, ANY_VALUE(DGROUP_NAME) AS DGROUP_NAME,
+           ANY_VALUE("METER TECH") AS "METER TECH", ANY_VALUE(METER_TECH_NAME) AS METER_TECH_NAME,
+           ANY_VALUE(METER_TECH_MANAGER) AS METER_TECH_MANAGER
+    FROM meter_tech_dim WHERE op_area_cd IS NOT NULL GROUP BY 1
 ),
-nearest AS (      -- closest esi_loc that has one
-    SELECT n.esi_loc, h.op_area_cd, h.D_GROUP, h.DGROUP_NAME, h."METER TECH", h.METER_TECH_NAME, h.METER_TECH_MANAGER,
-           ROUND(69 * SQRT(POW(h.latitude - n.latitude, 2) + POW((h.longitude - n.longitude) * 0.85, 2)), 2) AS borrow_miles
-    FROM need n JOIN have h USING (gy, gx)
-    QUALIFY ROW_NUMBER() OVER (PARTITION BY n.esi_loc ORDER BY borrow_miles, h.esi_loc) = 1
+need AS (         -- esi_locs missing an op area
+    SELECT DISTINCT TRIM(esi_loc) AS esi_loc,
+           CAST(FLOOR(latitude * 50) AS INT) AS gy, CAST(FLOOR(longitude * 50) AS INT) AS gx
+    FROM meter_tech_dim WHERE op_area_cd IS NULL AND latitude IS NOT NULL
+),
+borrow AS (       -- own square first, else the busiest of the 8 around it
+    SELECT n.esi_loc, c.op_area_cd
+    FROM need n, (VALUES (-1), (0), (1)) a(dy), (VALUES (-1), (0), (1)) b(dx)
+    JOIN cells c ON c.gy = n.gy + a.dy AND c.gx = n.gx + b.dx
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY n.esi_loc
+                               ORDER BY (a.dy = 0 AND b.dx = 0) DESC, c.meters_in_cell DESC, c.op_area_cd) = 1
 )
 SELECT m.* EXCLUDE (op_area_cd, D_GROUP, DGROUP_NAME, "METER TECH", METER_TECH_NAME, METER_TECH_MANAGER),
-       COALESCE(m.op_area_cd, n.op_area_cd)                 AS op_area_cd,
-       COALESCE(m.D_GROUP, n.D_GROUP)                       AS D_GROUP,
-       COALESCE(m.DGROUP_NAME, n.DGROUP_NAME)               AS DGROUP_NAME,
-       COALESCE(m."METER TECH", n."METER TECH")             AS "METER TECH",
-       COALESCE(m.METER_TECH_NAME, n.METER_TECH_NAME)       AS METER_TECH_NAME,
-       COALESCE(m.METER_TECH_MANAGER, n.METER_TECH_MANAGER) AS METER_TECH_MANAGER,
+       COALESCE(m.op_area_cd, b.op_area_cd)                 AS op_area_cd,
+       COALESCE(m.D_GROUP, g.D_GROUP)                       AS D_GROUP,
+       COALESCE(m.DGROUP_NAME, g.DGROUP_NAME)               AS DGROUP_NAME,
+       COALESCE(m."METER TECH", g."METER TECH")             AS "METER TECH",
+       COALESCE(m.METER_TECH_NAME, g.METER_TECH_NAME)       AS METER_TECH_NAME,
+       COALESCE(m.METER_TECH_MANAGER, g.METER_TECH_MANAGER) AS METER_TECH_MANAGER,
        CASE WHEN m.op_area_cd IS NOT NULL THEN 'ESI_LOC'
-            WHEN n.op_area_cd IS NOT NULL THEN 'Nearest'
-            ELSE 'None' END                                 AS op_area_source,
-       n.borrow_miles
+            WHEN b.op_area_cd IS NOT NULL THEN 'Nearby'
+            ELSE 'None' END                                 AS op_area_source
 FROM meter_tech_dim m
-LEFT JOIN nearest n ON n.esi_loc = TRIM(m.esi_loc)
+LEFT JOIN borrow b ON b.esi_loc = TRIM(m.esi_loc)
+LEFT JOIN groups g ON g.op_area_cd = b.op_area_cd AND m.op_area_cd IS NULL
 """).df()
 
-# CHECK: how op area was filled, and how far we had to borrow
-conn.execute("""
-SELECT op_area_source, COUNT(*) AS meters, MAX(borrow_miles) AS max_miles, MEDIAN(borrow_miles) AS median_miles
-FROM meter_tech_dim GROUP BY 1 ORDER BY 1
-""").df()
+conn.execute("SELECT op_area_source, COUNT(*) AS meters FROM meter_tech_dim GROUP BY 1 ORDER BY 1").df()
