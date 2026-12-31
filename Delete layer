@@ -1,13 +1,13 @@
-conn.execute(r"""
-WITH s4e AS (
-  SELECT DISTINCT TRIM(meterno) AS meterno
-  FROM map_points WHERE point_type = 'Nearby S4E'
-)
-SELECT h.instratd, h.instratd_source, h.meter_class, h.form_num, h.volts,
-       COUNT(*) AS meters
-FROM s4e
-LEFT JOIN read_parquet('C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\All_Hardware_IR_Volt_MeterTech.parquet') h
-       USING (meterno)
-GROUP BY ALL ORDER BY meters DESC
-LIMIT 25
+handoff_chart = conn.execute("""
+SELECT passed_by,
+       CASE outcome
+         WHEN '2 Removed same day'       THEN '1 Changed same day'
+         WHEN '3 Removed within 30 days' THEN '2 Changed within 30 days'
+         WHEN '4 Removed later'          THEN '3 Changed later'
+         ELSE '4 Still in the field' END AS outcome,
+       SUM(s4e_passed) AS s4e_passed
+FROM handoff
+GROUP BY 1, 2 ORDER BY 1, 2
 """).df()
+handoff_chart.to_excel(out + r"\handoff_chart.xlsx", index=False)
+handoff_chart
