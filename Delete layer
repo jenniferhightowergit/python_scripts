@@ -1,18 +1,1 @@
-enc_ir = conn.execute(r"""
-WITH enc AS (
-  SELECT emp_num, TRIM(meterno) AS meterno
-  FROM map_points WHERE point_type = 'Nearby S4E'
-)
-SELECT s.tech_profile,
-       COALESCE(h.instratd, 'No IR flag') AS s4e_meter_ir,
-       COUNT(*) AS s4e_passed,
-       COUNT(DISTINCT e.emp_num) AS techs,
-       ROUND(COUNT(*) / SUM(COUNT(*)) OVER (PARTITION BY s.tech_profile), 3) AS share_of_group
-FROM enc e
-JOIN tech_summary_flags s USING (emp_num)
-LEFT JOIN read_parquet('C:\Users\UMUE\Documents\JensFakeDW\Staging\parquet\All_Hardware_IR_Volt_MeterTech.parquet') h
-       ON h.meterno = e.meterno
-WHERE s.tech_profile IN ('Meter tech (IR)', 'SSR/FSR (self-contained)')
-GROUP BY ALL ORDER BY 1, 2
-""").df()
-enc_ir
+outlier_flags.drop(columns=['tech_profile']).to_excel(out + r"\outlier_flags.xlsx", index=False)
