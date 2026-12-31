@@ -1,4 +1,17 @@
-       CASE WHEN p.field_visits IS NULL THEN 'No field work'
-            WHEN p.field_visits = p.unknown_visits THEN 'Unknown'
-            WHEN p.ir_visits / (p.field_visits - p.unknown_visits) >= 0.50 THEN 'Meter tech (IR)'
-            ELSE 'SSR/FSR (self-contained)' END AS tech_profile
+ticket_profile = conn.execute("""
+SELECT f.tech_profile, f.outlier_metric_count, f.wr_per_day_flag, f.changes_per_day_flag,
+       t.emp_num, t.work_date, t.stop_seq, t.wr_no, t.ticket_type, t.work_category,
+       t.is_meter_work, t.is_multi_day,
+       ROUND(t.arr_comp_min, 1) AS onsite_min, t.isS4E, t.isRemovedonWR, t.isBatteryChange
+FROM ticket t
+JOIN tech_summary_flags f USING (emp_num)
+""").df()
+
+# What do the "No meter work" techs with High WRs per day actually work?
+conn.execute("""
+SELECT ticket_type, work_category, is_meter_work,
+       COUNT(*) AS wrs, COUNT(DISTINCT emp_num) AS techs
+FROM ticket_profile
+WHERE tech_profile = 'No meter work' AND wr_per_day_flag = 'High'
+GROUP BY ALL ORDER BY wrs DESC
+""").df()
