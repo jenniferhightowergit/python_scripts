@@ -1,10 +1,18 @@
-conn.execute("""
-WITH d AS (
-    SELECT esi_loc FROM df_location GROUP BY esi_loc
-    HAVING COUNT(DISTINCT (address_line_1, zip, latitude, longitude)) > 1
-    LIMIT 5
+location_dim = conn.execute("""
+WITH loc AS (
+    SELECT TRIM(esi_loc) AS esi_loc,
+           MIN(address_line_1) AS address_line_1,
+           MODE(zip) AS zip, MODE(city) AS city, MODE(county) AS county, MODE(state) AS state,
+           MODE(feeder) AS feeder, MODE(substation) AS substation, MODE(weather_zone) AS weather_zone,
+           MEDIAN(latitude) AS latitude, MEDIAN(longitude) AS longitude
+    FROM df_location
+    GROUP BY 1
 )
-SELECT l.esi_loc, l.address_line_1, l.zip, l.city, l.latitude, l.longitude
-FROM df_location l JOIN d USING (esi_loc)
-ORDER BY l.esi_loc
+SELECT m.*,
+       l.address_line_1, l.zip, l.city, l.county, l.state,
+       l.feeder, l.substation, l.weather_zone, l.latitude, l.longitude
+FROM meter_dim m
+LEFT JOIN loc l ON l.esi_loc = TRIM(m.esi_loc)
 """).df()
+
+print("Duplicate meters:", len(location_dim) - location_dim['meterno'].nunique())   # expect 0
